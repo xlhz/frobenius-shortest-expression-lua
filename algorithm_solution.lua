@@ -3,12 +3,14 @@
 
 运行环境：Lua 5.3 或更高版本（需要 math.type、math.maxinteger、//）
 
-输入格式（控制台依次输入三个常数与 N，共 4 个整数，自动结束；也兼容旧的 q N 格式）：
-    a1 a2 a3
+输入格式（控制台先输入常数个数 m，再输入 m 个常数，最后输入目标数 N，读满后自动结束）：
+    m
+    a1 a2 ... am
     N
 
 含义：
-    a1 a2 a3  可选用的三个正整数常数
+    m         正整数常数的个数
+    a1..am    可选用的 m 个正整数常数
     N         目标非负整数
 
 程序输出：
@@ -816,50 +818,35 @@ local function readNumberLine()
 end
 
 local function parseInput()
-    local first = readNumberLine()
-    if first == nil then
-        error("输入不能为空：请依次输入三个常数和目标数 N")
-    end
-
-    local rawA, N
-    if #first == 2 then
-        -- 兼容旧格式：第一行 q N，随后 q 个常数。
-        local q = first[1]
-        N = first[2]
-        if q <= 0 then
-            error("q 必须大于 0")
-        end
-        rawA = {}
-        while #rawA < q do
+    local values = {}
+    local function ensure(count, message)
+        while #values < count do
             local more = readNumberLine()
             if more == nil then
-                error(string.format("输入常数数量不足：声明 q=%d，实际读取 %d 个", q, #rawA))
-            end
-            for _, value in ipairs(more) do
-                rawA[#rawA + 1] = value
-            end
-        end
-        if #rawA ~= q then
-            error(string.format("输入常数数量不匹配：声明 q=%d，实际读取 %d 个", q, #rawA))
-        end
-    else
-        -- 新格式：依次输入三个常数与 N，共 4 个整数，输入后自动结束。
-        local values = first
-        while #values < 4 do
-            local more = readNumberLine()
-            if more == nil then
-                error("输入不足：请依次输入三个常数和目标数 N")
+                error(message)
             end
             for _, value in ipairs(more) do
                 values[#values + 1] = value
             end
         end
-        if #values ~= 4 then
-            error("输入格式应为：三个常数 + 目标数 N（共 4 个整数）")
-        end
-        rawA = { values[1], values[2], values[3] }
-        N = values[4]
     end
+
+    ensure(1, "输入不能为空：请依次输入 m、m 个常数和目标数 N")
+    local m = values[1]
+    if m <= 0 then
+        error("常数个数 m 必须大于 0")
+    end
+
+    ensure(m + 2, string.format("输入不足：声明 m=%d，需要 m 个常数和目标数 N", m))
+    if #values ~= m + 2 then
+        error(string.format("输入个数不匹配：声明 m=%d，应输入 %d 个整数，实际输入 %d 个", m, m + 2, #values))
+    end
+
+    local rawA = {}
+    for i = 2, m + 1 do
+        rawA[#rawA + 1] = values[i]
+    end
+    local N = values[m + 2]
 
     if N < 0 then
         error("N 必须是非负整数")
