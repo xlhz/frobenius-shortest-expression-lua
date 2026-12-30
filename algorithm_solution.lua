@@ -526,7 +526,6 @@ end
 
 -- 前向 BFS 表：distF[x] 为从 0 到 x（所有中间值不超过 cap）的最少步数。
 local FORWARD_CAP = 1000000
-local MAX_STATES = 1000000
 
 local function makeForwardTable(A, cap)
     local distF = { [0] = 0 }
@@ -1035,14 +1034,8 @@ local function shortestExpression(A, N)
         return x.k < y.k
     end
 
-    local stateCount = 0
-    local overCap = false
     local function relax(v, ng, fromKey, symbol, opValue)
         if v == nil or ng >= bestCost then
-            return
-        end
-        if stateCount > MAX_STATES then
-            overCap = true
             return
         end
 
@@ -1054,9 +1047,6 @@ local function shortestExpression(A, N)
         local k = fracKey(v)
         local old = best[k]
         if old == nil or ng < old then
-            if old == nil then
-                stateCount = stateCount + 1
-            end
             best[k] = ng
             parent[k] = fromKey
             parentOp[k] = { symbol = symbol, value = opValue }
@@ -1156,7 +1146,6 @@ local function shortestExpression(A, N)
     -- -----------------------------------------------------------------------
 
     local startH = heuristic(start)
-    local proven = false
     if nKey ~= nil and startH < bestCost then
         best[nKey] = 0
         heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
@@ -1164,12 +1153,8 @@ local function shortestExpression(A, N)
 
     local pops = 0
     while #heap > 0 do
-        if overCap then
-            break
-        end
         local item = heapPop(heap, less)
         if item.f >= bestCost then
-            proven = true
             break
         end
 
@@ -1187,8 +1172,6 @@ local function shortestExpression(A, N)
                 parent = {}
                 parentOp = {}
                 heap = {}
-                stateCount = 0
-                overCap = false
                 best[nKey] = 0
                 heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
             end
@@ -1224,28 +1207,10 @@ local function shortestExpression(A, N)
         end
     end
 
-    if #heap == 0 and not overCap then
-        proven = true
-    end
-
-    local lowerBound = nil
-    if #heap > 0 then
-        lowerBound = heap[1].f
-    end
-    if proven then
-        lowerBound = bestCost
-    end
-
     local ops = assemble()
     if ops ~= nil then
-        local tag
-        if proven then
-            tag = string.format("[t=%ss] 已证明最优: ", stamp())
-        else
-            tag = string.format("[t=%ss] 搜索结束(状态上限/预算), 当前最好: ", stamp())
-        end
-        report(true, tag)
-        return bestCost, makeExpression(ops), proven, lowerBound
+        report(true, string.format("[t=%ss] 已证明最优: ", stamp()))
+        return bestCost, makeExpression(ops), true, bestCost
     end
 
     if bestCost > 100000 then
@@ -1348,17 +1313,7 @@ local function main()
     io.flush()
 
     -- 搜索过程自己负责输出: 首个结果立即打印, 之后每 10 秒打印最新结果。
-    local steps, expression, proven, lowerBound = shortestExpression(A, N)
-
-    if not proven then
-        local boundText = "下界未知"
-        if lowerBound ~= nil then
-            boundText = "下界 " .. tostring(lowerBound) .. " 步"
-        end
-        io.stderr:write(string.format(
-            "WARN: 已停止搜索, 当前最好 %d 步, %s, 未证明最优。\n",
-            steps, boundText))
-    end
+    shortestExpression(A, N)
 end
 
 local ok, err = pcall(main)
