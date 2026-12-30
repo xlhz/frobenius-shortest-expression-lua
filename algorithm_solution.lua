@@ -1,4 +1,4 @@
---[[
+﻿--[[
 整数表示问题 + 最短算术表达式
 
 运行环境：Lua 5.3 或更高版本（需要 math.type、math.maxinteger、//）
@@ -587,9 +587,280 @@ local function fallbackExpression(A, N, hasOne)
     return N + 1, expr
 end
 
+-- 前向 BFS 表：distF[x] 为从 0 到 x（所有中间值不超过 cap）的最少步数。
+local FORWARD_CAP = 1000000
+local MAX_POPS = 80000
+local MAX_STATES = 400000
+
+local function makeForwardTable(A, cap)
+    local distF = { [0] = 0 }
+    local queue = { 0 }
+    local head = 1
+    while head <= #queue do
+        local x = queue[head]
+        head = head + 1
+        local d = distF[x] + 1
+        for i = 1, #A do
+            local a = A[i]
+            -- a 超过 cap 时加减乘都不会落在表内，且可能整数溢出。
+            if a <= cap then
+                local y = x + a
+                if y <= cap and distF[y] == nil then
+                    distF[y] = d
+                    queue[#queue + 1] = y
+                end
+                if x >= a then
+                    y = x - a
+                    if distF[y] == nil then
+                        distF[y] = d
+                        queue[#queue + 1] = y
+                    end
+                end
+            end
+            if a > 1 and x % a == 0 then
+                local y = x // a
+                if distF[y] == nil then
+                    distF[y] = d
+                    queue[#queue + 1] = y
+                end
+            end
+            if x > 0 and a <= cap // x then
+                local y = x * a
+                if distF[y] == nil then
+                    distF[y] = d
+                    queue[#queue + 1] = y
+                end
+            end
+        end
+    end
+    return distF
+end
+
+-- 按前向表回溯出 0 -> target 的正向操作序列。
+local function forwardPathFromTable(distF, A, target, cap)
+    local total = distF[target]
+    if total == nil then
+        return nil
+    end
+    local back = {}
+    local cur = target
+    while cur ~= 0 do
+        local d = distF[cur]
+        local picked = nil
+        for i = 1, #A do
+            local a = A[i]
+            if cur >= a and distF[cur - a] == d - 1 then
+                picked = { symbol = "+", value = a }
+                cur = cur - a
+                break
+            end
+            if cur <= cap - a and distF[cur + a] == d - 1 then
+                picked = { symbol = "-", value = a }
+                cur = cur + a
+                break
+            end
+            if a > 1 and cur % a == 0 and distF[cur // a] == d - 1 then
+                picked = { symbol = "*", value = a }
+                cur = cur // a
+                break
+            end
+            if cur > 0 and a <= cap // cur and distF[cur * a] == d - 1 then
+                picked = { symbol = "/", value = a }
+                cur = cur * a
+                break
+            end
+        end
+        if picked == nil then
+            return nil
+        end
+        back[#back + 1] = picked
+        if #back > total then
+            return nil
+        end
+    end
+
+    local ops = {}
+    for i = #back, 1, -1 do
+        ops[#ops + 1] = back[i]
+    end
+    return ops
+end
+
+-- 小数（余数）的加减表示：只使用 +a 与 -a。
+local function makeDigitTable(A)
+    local U = A[#A]
+    local cap
+    if U <= 2500000 then
+        cap = 4 * U + 8
+    else
+        cap = 10000000
+    end
+
+    local distD = { [0] = 0 }
+    local queue = { 0 }
+    local head = 1
+    while head <= #queue do
+        local x = queue[head]
+        head = head + 1
+        local d = distD[x] + 1
+        for i = 1, #A do
+            local a = A[i]
+            if a <= cap then
+                local y = x + a
+                if y <= cap and distD[y] == nil then
+                    distD[y] = d
+                    queue[#queue + 1] = y
+                end
+                if x >= a then
+                    y = x - a
+                    if distD[y] == nil then
+                        distD[y] = d
+                        queue[#queue + 1] = y
+                    end
+                end
+            end
+        end
+    end
+
+    return distD, cap
+end
+
+-- 用“除以常数 + 小余数”的递归分解构造合法表达式，得到与 N 的对数同阶的步数上界。
+local function buildByRadix(A, N, distD, digitCap)
+    if A[#A] <= 1 then
+        return nil, nil
+    end
+
+    local function digitOps(r)
+        local total = distD[r]
+        if total == nil then
+            return nil
+        end
+        local back = {}
+        local cur = r
+        while cur ~= 0 do
+            local d = distD[cur]
+            local picked = nil
+            for i = 1, #A do
+                local a = A[i]
+                if a <= digitCap then
+                    if cur >= a and distD[cur - a] == d - 1 then
+                        picked = { symbol = "+", value = a }
+                        cur = cur - a
+                        break
+                    end
+                    if cur + a <= digitCap and distD[cur + a] == d - 1 then
+                        picked = { symbol = "-", value = a }
+                        cur = cur + a
+                        break
+                    end
+                end
+            end
+            if picked == nil then
+                return nil
+            end
+            back[#back + 1] = picked
+        end
+
+        local ops = {}
+        for i = #back, 1, -1 do
+            ops[#ops + 1] = back[i]
+        end
+        return ops
+    end
+
+    local memoCost = {}
+    local memoOps = {}
+    local building = {}
+    local nodes = 0
+
+    local function build(x)
+        if x == 0 then
+            return 0, {}
+        end
+        local cached = memoCost[x]
+        if cached ~= nil then
+            return cached, memoOps[x]
+        end
+        if building[x] then
+            return nil, nil
+        end
+        nodes = nodes + 1
+        if nodes > 200000 then
+            return nil, nil
+        end
+        building[x] = true
+
+        local bestCost, bestOps = nil, nil
+        for i = 1, #A do
+            if A[i] == x then
+                bestCost, bestOps = 1, { { symbol = "+", value = x } }
+                break
+            end
+        end
+
+        if bestCost == nil and x < A[1] then
+            local ops = digitOps(x)
+            if ops ~= nil then
+                bestCost, bestOps = #ops, ops
+            end
+        end
+
+        if bestCost == nil then
+            for i = 1, #A do
+                local a = A[i]
+                if a > 1 then
+                    local q = x // a
+                    local cands = {
+                        { q = q, neg = false, r = x - q * a },
+                        { q = q + 1, neg = true, r = (q + 1) * a - x },
+                    }
+                    for k = 1, 2 do
+                        local cand = cands[k]
+                        if cand.q < x then
+                            local subCost, subOps = build(cand.q)
+                            local rOps = digitOps(cand.r)
+                            if subCost ~= nil and rOps ~= nil then
+                                local cost = subCost + 1 + #rOps
+                                if bestCost == nil or cost < bestCost then
+                                    local ops = {}
+                                    for j = 1, #subOps do
+                                        ops[#ops + 1] = subOps[j]
+                                    end
+                                    ops[#ops + 1] = { symbol = "*", value = a }
+                                    for j = 1, #rOps do
+                                        local op = rOps[j]
+                                        if cand.neg then
+                                            if op.symbol == "+" then
+                                                ops[#ops + 1] = { symbol = "-", value = op.value }
+                                            else
+                                                ops[#ops + 1] = { symbol = "+", value = op.value }
+                                            end
+                                        else
+                                            ops[#ops + 1] = op
+                                        end
+                                    end
+                                    bestCost, bestOps = cost, ops
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        building[x] = nil
+        memoCost[x] = bestCost
+        memoOps[x] = bestOps
+        return bestCost, bestOps
+    end
+
+    return build(N)
+end
+
 local function shortestExpression(A, N)
     if N == 0 then
-        return 0, "0"
+        return 0, "0", true
     end
 
     local contains = {}
@@ -602,18 +873,54 @@ local function shortestExpression(A, N)
     end
 
     if contains[N] then
-        return 1, "(0+" .. tostring(N) .. ")"
+        return 1, "(0+" .. tostring(N) .. ")", true
     end
 
     if A[#A] == 1 then
-        return fallbackExpression(A, N, true)
+        local c, e = fallbackExpression(A, N, true)
+        return c, e, true
     end
 
-    local upperBound = hasOne and N or (N + 1)
     local Amax = A[#A]
     local ALimbs = constLimbsList(A)
     local h1Small = makeGrowthHeuristic(Amax)
     local oneStep, twoStep = makeTwoStepSet(A, ALimbs)
+
+    -- 前向 BFS 表：小值直接给出可行解，并作为反向搜索的汇合目标。
+    local cap = FORWARD_CAP
+    local distF = makeForwardTable(A, cap)
+
+    local distD, digitCap = makeDigitTable(A)
+    local radixCost, radixOps = buildByRadix(A, N, distD, digitCap)
+
+    local fallbackCost = hasOne and N or (N + 1)
+    local bestCost, bestOps = fallbackCost, nil
+    if radixCost ~= nil and radixCost < bestCost then
+        bestCost, bestOps = radixCost, radixOps
+    end
+
+    local meetValue, meetG = nil, nil
+    local function consider(v, g)
+        local d = distF[v]
+        if d == nil then
+            return
+        end
+        local total = g + d
+        if total < bestCost then
+            bestCost = total
+            bestOps = nil
+            meetValue = v
+            meetG = g
+        end
+    end
+
+    if distF[N] ~= nil then
+        consider(N, 0)
+    end
+
+    if bestCost > 1000000 then
+        error(string.format("表达式过长（至少 %d 步），请检查常数与目标数", bestCost))
+    end
 
     local MLimbs = ALimbs[#A]
     local powM = { limbsFromInt(1) }
@@ -691,19 +998,28 @@ local function shortestExpression(A, N)
         return x.k < y.k
     end
 
+    local stateCount = 0
+    local overCap = false
     local function relax(v, ng, fromKey, symbol, opValue)
-        if ng >= upperBound then
+        if ng >= bestCost then
+            return
+        end
+        if stateCount > MAX_STATES then
+            overCap = true
             return
         end
 
         local h = heuristic(v)
-        if h >= upperBound - ng then
+        if h >= bestCost - ng then
             return
         end
 
         local k = valueKey(v)
         local old = best[k]
         if old == nil or ng < old then
+            if old == nil then
+                stateCount = stateCount + 1
+            end
             best[k] = ng
             parent[k] = fromKey
             parentOp[k] = { symbol = symbol, value = opValue }
@@ -712,25 +1028,34 @@ local function shortestExpression(A, N)
     end
 
     local startH = heuristic(N)
-    if startH < upperBound then
+    if startH < bestCost then
         best[N] = 0
         heapPush(heap, { x = N, k = N, g = 0, f = startH }, less)
     end
 
-    local optimalCost = nil
-
+    -- 反向 A*：目标是 0，或任何已由前向 BFS 求出精确距离的小值（汇合）。
+    local pops = 0
+    local proven = false
     while #heap > 0 do
         local item = heapPop(heap, less)
-        local u, g, uk = item.x, item.g, item.k
+        if item.f >= bestCost then
+            proven = true
+            break
+        end
 
+        pops = pops + 1
+        if pops > MAX_POPS then
+            break
+        end
+
+        local u, g, uk = item.x, item.g, item.k
         if best[uk] == g then
-            if type(u) == "number" and u == 0 then
-                optimalCost = g
-                break
+            if type(u) == "number" then
+                consider(u, g)
             end
 
             local ng = g + 1
-            if ng < upperBound then
+            if ng < bestCost then
                 for i = 1, #A do
                     local a = A[i]
                     local aL = ALimbs[i]
@@ -760,33 +1085,48 @@ local function shortestExpression(A, N)
         end
     end
 
-    if optimalCost == nil then
-        return fallbackExpression(A, N, hasOne)
+    if #heap == 0 and not overCap then
+        proven = true
     end
 
-    -- 由 goal=0 沿 parent 链恢复正向操作序列：0 -> ... -> N。
-    local ops = {}
-    local state = 0
-    local guard = 0
-    while state ~= N do
-        local op = parentOp[state]
-        local p = parent[state]
-        if op == nil or p == nil then
-            error("表达式恢复失败：父节点记录不完整")
+    -- 优先使用汇合解：前向表路径 + 反向父链。
+    if meetValue ~= nil and meetG + distF[meetValue] == bestCost then
+        local ops = forwardPathFromTable(distF, A, meetValue, cap)
+        if ops ~= nil and #ops == distF[meetValue] then
+            local state = meetValue
+            local guard = 0
+            local ok = true
+            while state ~= N do
+                local op = parentOp[state]
+                local p = parent[state]
+                if op == nil or p == nil then
+                    ok = false
+                    break
+                end
+                ops[#ops + 1] = op
+                state = p
+                guard = guard + 1
+                if guard > bestCost then
+                    ok = false
+                    break
+                end
+            end
+            if ok and #ops == bestCost then
+                return bestCost, makeExpression(ops), proven
+            end
         end
-        ops[#ops + 1] = op
-        state = p
-        guard = guard + 1
-        if guard > optimalCost then
-            error("表达式恢复失败：父节点链存在环")
-        end
     end
 
-    if #ops ~= optimalCost then
-        error("表达式恢复失败：恢复的操作数与最短距离不一致")
+    if bestOps ~= nil and #bestOps == bestCost then
+        return bestCost, makeExpression(bestOps), proven
     end
 
-    return optimalCost, makeExpression(ops)
+    if bestCost > 100000 then
+        error(string.format("表达式过长（至少 %d 步），请检查常数与目标数", bestCost))
+    end
+
+    local c, e = fallbackExpression(A, N, hasOne)
+    return c, e, true
 end
 
 -- ---------------------------------------------------------------------------
@@ -876,11 +1216,14 @@ local function main()
     local A, N = parseInput()
 
     local f = frobenius(A)
-    local steps, expression = shortestExpression(A, N)
+    local steps, expression, proven = shortestExpression(A, N)
 
     io.write("Frobenius: ", valueToString(f), "\n")
     io.write("Minimum operations: ", tostring(steps), "\n")
     io.write("Expression: ", expression, "\n")
+    if not proven then
+        io.stderr:write("WARN: 搜索达到预算上限，输出的是当前最好可行解，未证明最优。\n")
+    end
 end
 
 local ok, err = pcall(main)
