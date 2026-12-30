@@ -167,13 +167,6 @@ local function makeValue(l)
     return { limbs = l, key = key }
 end
 
-local function valueKey(v)
-    if type(v) == "number" then
-        return v
-    end
-    return v.key
-end
-
 local function cmpValue(x, y)
     if type(x) == "number" then
         if type(y) == "number" then
@@ -221,19 +214,6 @@ local function subValueConst(v, a, aLimbs)
         return v - a
     end
     return makeValue(subLimbs(v.limbs, aLimbs))
-end
-
-local function mulValueConst(v, a, aLimbs)
-    if a == 1 then
-        return v
-    end
-    if type(v) == "number" then
-        if v <= MAXINT // a then
-            return v * a
-        end
-        return makeValue(mulLimbs(limbsFromInt(v), aLimbs))
-    end
-    return makeValue(mulLimbs(v.limbs, aLimbs))
 end
 
 local function curLimbs(rem, d)
@@ -284,20 +264,6 @@ local function divmodBigConst(l, a, aLimbs)
         rem = trySmall(subLimbs(cur, prod))
     end
     return trimLimbs(q), rem
-end
-
-local function divValueConst(v, a, aLimbs)
-    if type(v) == "number" then
-        if v % a == 0 then
-            return v // a
-        end
-        return nil
-    end
-    local ql, rem = divmodBigConst(v.limbs, a, aLimbs)
-    if rem == 0 then
-        return makeValue(ql)
-    end
-    return nil
 end
 
 local function constLimbsList(A)
@@ -452,40 +418,6 @@ end
 -- Part II：最短算术表达式
 -- 反向建图 + A*。
 -- ---------------------------------------------------------------------------
-
--- h1(x)：从 0 到 x 至少需要多少步。
--- 每一步产生的最大值至多按 Amax 倍增长，因此 x <= Amax^k。
-local function makeGrowthHeuristic(Amax)
-    if Amax == 1 then
-        return function(x)
-            return x
-        end
-    end
-
-    return function(x)
-        if x == 0 then
-            return 0
-        end
-        if x == 1 then
-            return 1
-        end
-
-        local k = 0
-        local p = 1
-        while p < x do
-            k = k + 1
-            if p > MAXINT // Amax then
-                -- p*Amax 已超过 MAXINT，而 x 不会超过 MAXINT。
-                return k
-            end
-            p = p * Amax
-        end
-        if k < 1 then
-            return 1
-        end
-        return k
-    end
-end
 
 local function makeExpression(ops)
     local parts = { "0" }
@@ -802,7 +734,7 @@ local function shortestExpression(A, N)
 
     if N == 0 then
         emit(0, "0")
-        return 0, "0", true, 0
+        return
     end
 
     local contains = {}
@@ -816,13 +748,13 @@ local function shortestExpression(A, N)
 
     if contains[N] then
         emit(1, "(0+" .. tostring(N) .. ")")
-        return 1, "(0+" .. tostring(N) .. ")", true, 1
+        return
     end
 
     if A[#A] == 1 then
         local c, e = fallbackExpression(A, N, true)
         emit(c, e)
-        return c, e, true, c
+        return
     end
 
     local Amax = A[#A]
@@ -1210,7 +1142,7 @@ local function shortestExpression(A, N)
     local ops = assemble()
     if ops ~= nil then
         report(true, string.format("[t=%ss] 已证明最优: ", stamp()))
-        return bestCost, makeExpression(ops), true, bestCost
+        return
     end
 
     if bestCost > 100000 then
@@ -1219,7 +1151,6 @@ local function shortestExpression(A, N)
 
     local c, e = fallbackExpression(A, N, hasOne)
     emit(c, e)
-    return c, e, true, c
 end
 
 -- ---------------------------------------------------------------------------
