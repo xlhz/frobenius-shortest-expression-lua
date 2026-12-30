@@ -860,7 +860,7 @@ end
 
 local function shortestExpression(A, N)
     if N == 0 then
-        return 0, "0", true
+        return 0, "0", true, 0
     end
 
     local contains = {}
@@ -873,12 +873,12 @@ local function shortestExpression(A, N)
     end
 
     if contains[N] then
-        return 1, "(0+" .. tostring(N) .. ")", true
+        return 1, "(0+" .. tostring(N) .. ")", true, 1
     end
 
     if A[#A] == 1 then
         local c, e = fallbackExpression(A, N, true)
-        return c, e, true
+        return c, e, true, c
     end
 
     local Amax = A[#A]
@@ -920,6 +920,24 @@ local function shortestExpression(A, N)
 
     if bestCost > 1000000 then
         error(string.format("表达式过长（至少 %d 步），请检查常数与目标数", bestCost))
+    end
+
+    -- 大 N 时分搜索值域做投影：反向状态超过 N*M^2 后几乎不可能更优，
+    -- 剪掉它们既控制大整数运算开销，也避免内存膨胀。小 N 保持精确搜索。
+    local popLimit = MAX_POPS
+    local stateLimit = MAX_STATES
+    local magCap = nil
+    if N > FORWARD_CAP then
+        if N <= 1000000000000 then
+            popLimit = 400000
+        elseif N <= 1000000000000000 then
+            popLimit = 200000
+        else
+            popLimit = 100000
+        end
+        stateLimit = popLimit * 2
+        local lastLimbs = ALimbs[#A]
+        magCap = mulValueConst(mulValueConst(N, Amax, lastLimbs), Amax, lastLimbs)
     end
 
     local MLimbs = ALimbs[#A]
@@ -1004,7 +1022,11 @@ local function shortestExpression(A, N)
         if ng >= bestCost then
             return
         end
-        if stateCount > MAX_STATES then
+        if stateCount > stateLimit then
+            overCap = true
+            return
+        end
+        if magCap ~= nil and cmpValue(v, magCap) > 0 then
             overCap = true
             return
         end
@@ -1036,6 +1058,7 @@ local function shortestExpression(A, N)
     -- 反向 A*：目标是 0，或任何已由前向 BFS 求出精确距离的小值（汇合）。
     local pops = 0
     local proven = false
+    local extended = false
     while #heap > 0 do
         local item = heapPop(heap, less)
         if item.f >= bestCost then
@@ -1044,8 +1067,15 @@ local function shortestExpression(A, N)
         end
 
         pops = pops + 1
-        if pops > MAX_POPS then
-            break
+        if pops > popLimit then
+            -- 下界已很接近当前最好解时，追加预算以尽量给出“已证明最优”的结论。
+            local bound = #heap > 0 and heap[1].f or bestCost
+            if not extended and bestCost - bound <= 3 and popLimit < 1000000 then
+                popLimit = popLimit * 3
+                extended = true
+            else
+                break
+            end
         end
 
         local u, g, uk = item.x, item.g, item.k
@@ -1089,6 +1119,15 @@ local function shortestExpression(A, N)
         proven = true
     end
 
+    -- 堆顶是剩余状态中最小的 f，可作为最优步数的下界。
+    local lowerBound = nil
+    if #heap > 0 then
+        lowerBound = heap[1].f
+    end
+    if proven then
+        lowerBound = bestCost
+    end
+
     -- 优先使用汇合解：前向表路径 + 反向父链。
     if meetValue ~= nil and meetG + distF[meetValue] == bestCost then
         local ops = forwardPathFromTable(distF, A, meetValue, cap)
@@ -1112,13 +1151,13 @@ local function shortestExpression(A, N)
                 end
             end
             if ok and #ops == bestCost then
-                return bestCost, makeExpression(ops), proven
+                return bestCost, makeExpression(ops), proven, lowerBound
             end
         end
     end
 
     if bestOps ~= nil and #bestOps == bestCost then
-        return bestCost, makeExpression(bestOps), proven
+        return bestCost, makeExpression(bestOps), proven, lowerBound
     end
 
     if bestCost > 100000 then
@@ -1126,7 +1165,7 @@ local function shortestExpression(A, N)
     end
 
     local c, e = fallbackExpression(A, N, hasOne)
-    return c, e, true
+    return c, e, true, c
 end
 
 -- ---------------------------------------------------------------------------
@@ -1216,13 +1255,19 @@ local function main()
     local A, N = parseInput()
 
     local f = frobenius(A)
-    local steps, expression, proven = shortestExpression(A, N)
+    local steps, expression, proven, lowerBound = shortestExpression(A, N)
 
     io.write("Frobenius: ", valueToString(f), "\n")
     io.write("Minimum operations: ", tostring(steps), "\n")
     io.write("Expression: ", expression, "\n")
     if not proven then
-        io.stderr:write("WARN: 搜索达到预算上限，输出的是当前最好可行解，未证明最优。\n")
+        local boundText = "下界未知"
+        if lowerBound ~= nil then
+            boundText = "下界 " .. tostring(lowerBound) .. " 步"
+        end
+        io.stderr:write(string.format(
+            "WARN: 搜索达到预算上限,当前最好 %d 步,%s,未证明最优。\n",
+            steps, boundText))
     end
 end
 
