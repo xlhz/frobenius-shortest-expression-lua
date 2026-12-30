@@ -458,6 +458,56 @@ end
 
 -- 前向 BFS 表：distF[x] 为从 0 到 x（所有中间值不超过 cap）的最少步数。
 local FORWARD_CAP = 1000000
+local CHECKPOINT_FILE = "search_checkpoint.txt"
+
+local function splitTabs(line)
+    local out = {}
+    local start = 1
+    while true do
+        local p = line:find("\t", start, true)
+        if p == nil then
+            out[#out + 1] = line:sub(start)
+            return out
+        end
+        out[#out + 1] = line:sub(start, p - 1)
+        start = p + 1
+    end
+end
+
+local function parseFracKey(k)
+    local raw = k
+    local neg = false
+    if k:sub(1, 1) == "-" then
+        neg = true
+        k = k:sub(2)
+    end
+    local slash = k:find("/", 1, true)
+    if slash == nil then
+        return nil
+    end
+    local numPart = k:sub(1, slash - 1)
+    local denPart = k:sub(slash + 1)
+    local num = {}
+    if numPart ~= "0" then
+        for tok in numPart:gmatch("%d+") do
+            num[#num + 1] = tonumber(tok)
+        end
+        if #num == 0 then
+            return nil
+        end
+    end
+    local den = {}
+    for tok in denPart:gmatch("%d+") do
+        den[#den + 1] = tonumber(tok)
+    end
+    if #den == 0 then
+        return nil
+    end
+    if #num == 0 then
+        neg = false
+    end
+    return { neg = neg, num = num, den = den, key = raw }
+end
 
 local function makeForwardTable(A, cap)
     local distF = { [0] = 0 }
@@ -1074,16 +1124,250 @@ local function shortestExpression(A, N)
     end
 
     -- -----------------------------------------------------------------------
+    -- 断点续传: 周期保存, 启动时自动恢复
+    -- -----------------------------------------------------------------------
+
+    local pops = 0
+
+    local function loadCheckpoint()
+        local fh = io.open(CHECKPOINT_FILE, "rb")
+        if fh == nil then
+            return nil
+        end
+        local function nextLine()
+            local line = fh:read("*l")
+            if line ~= nil then
+                line = line:gsub("\r$", "")
+            end
+            return line
+        end
+        local function fail()
+            fh:close()
+            return nil
+        end
+
+        if nextLine() ~= "v1" then
+            return fail()
+        end
+        local headLine = nextLine()
+        if headLine == nil then
+            return fail()
+        end
+        local hf = splitTabs(headLine)
+        if hf[1] ~= "A" then
+            return fail()
+        end
+        local m = tonumber(hf[2])
+        if m ~= #A or #hf ~= 2 + m then
+            return fail()
+        end
+        for i = 1, m do
+            if tonumber(hf[2 + i]) ~= A[i] then
+                return fail()
+            end
+        end
+
+        local metaLine = nextLine()
+        if metaLine == nil then
+            return fail()
+        end
+        local mf = splitTabs(metaLine)
+        if mf[1] ~= "meta" or #mf < 8 then
+            return fail()
+        end
+        local savedCost = tonumber(mf[2])
+        local savedFrac = mf[3] == "1"
+        local savedPops = tonumber(mf[4])
+        local opsCount = tonumber(mf[5])
+        local savedMeetKey = mf[6] ~= "" and mf[6] or nil
+        local savedMeetValue = mf[7] ~= "" and tonumber(mf[7]) or nil
+        local savedMeetG = mf[8] ~= "" and tonumber(mf[8]) or nil
+        if savedCost == nil or savedPops == nil or opsCount == nil or opsCount < 0 then
+            return fail()
+        end
+
+        local savedOps = nil
+        if opsCount > 0 then
+            savedOps = {}
+            for i = 1, opsCount do
+                local opLine = nextLine()
+                if opLine == nil then
+                    return fail()
+                end
+                local of = splitTabs(opLine)
+                if #of < 2 then
+                    return fail()
+                end
+                local v = tonumber(of[2])
+                if of[1] == "" or v == nil then
+                    return fail()
+                end
+                savedOps[i] = { symbol = of[1], value = v }
+            end
+        end
+
+        local bestLine = nextLine()
+        if bestLine == nil then
+            return fail()
+        end
+        local bf = splitTabs(bestLine)
+        if bf[1] ~= "best" then
+            return fail()
+        end
+        local bcount = tonumber(bf[2])
+        if bcount == nil or bcount < 0 then
+            return fail()
+        end
+        local rbest, rparent, rparentOp = {}, {}, {}
+        for i = 1, bcount do
+            local line = nextLine()
+            if line == nil then
+                return fail()
+            end
+            local f = splitTabs(line)
+            if #f < 5 then
+                return fail()
+            end
+            local k = f[1]
+            local g = tonumber(f[2])
+            if k == "" or g == nil then
+                return fail()
+            end
+            rbest[k] = g
+            if f[3] ~= "" then
+                rparent[k] = f[3]
+            end
+            if f[4] ~= "" and f[5] ~= "" then
+                local v = tonumber(f[5])
+                if v == nil then
+                    return fail()
+                end
+                rparentOp[k] = { symbol = f[4], value = v }
+            end
+        end
+
+        local heapLine = nextLine()
+        if heapLine == nil then
+            return fail()
+        end
+        local hhf = splitTabs(heapLine)
+        if hhf[1] ~= "heap" then
+            return fail()
+        end
+        local hcount = tonumber(hhf[2])
+        if hcount == nil or hcount < 0 then
+            return fail()
+        end
+
+        local oldCost = bestCost
+        bestCost = savedCost
+        local rheap = {}
+        for i = 1, hcount do
+            local line = nextLine()
+            if line == nil then
+                bestCost = oldCost
+                return fail()
+            end
+            local f = splitTabs(line)
+            local k = f[1]
+            local g = tonumber(f[2] or "")
+            if k == nil or k == "" or g == nil then
+                bestCost = oldCost
+                return fail()
+            end
+            local x = parseFracKey(k)
+            if x == nil then
+                bestCost = oldCost
+                return fail()
+            end
+            local h = heuristic(x)
+            rheap[i] = { x = x, k = k, g = g, f = g + h }
+        end
+        fh:close()
+
+        bestOps = savedOps
+        best = rbest
+        parent = rparent
+        parentOp = rparentOp
+        heap = rheap
+        allowFrac = savedFrac
+        pops = savedPops
+        meetKey = savedMeetKey
+        meetValue = savedMeetValue
+        meetG = savedMeetG
+        io.stderr:write(string.format("已从检查点恢复: 状态 %d, 当前最好 %d 步\n", bcount, bestCost))
+        return true
+    end
+
+    local function saveCheckpoint()
+        local tmp = CHECKPOINT_FILE .. ".tmp"
+        local fh = io.open(tmp, "wb")
+        if fh == nil then
+            return
+        end
+
+        fh:write("v1\n")
+        local head = { "A", tostring(#A) }
+        for i = 1, #A do
+            head[#head + 1] = tostring(A[i])
+        end
+        fh:write(table.concat(head, "\t"), "\n")
+
+        local opCount = bestOps ~= nil and #bestOps or 0
+        local meta = {
+            "meta",
+            tostring(bestCost),
+            allowFrac and "1" or "0",
+            tostring(pops),
+            tostring(opCount),
+            meetKey or "",
+            meetValue ~= nil and tostring(meetValue) or "",
+            meetG ~= nil and tostring(meetG) or "",
+        }
+        fh:write(table.concat(meta, "\t"), "\n")
+        if bestOps ~= nil then
+            for i = 1, #bestOps do
+                local op = bestOps[i]
+                fh:write(op.symbol, "\t", tostring(op.value), "\n")
+            end
+        end
+
+        local count = 0
+        for _ in pairs(best) do
+            count = count + 1
+        end
+        fh:write("best\t", tostring(count), "\n")
+        for k, g in pairs(best) do
+            local op = parentOp[k]
+            fh:write(k, "\t", tostring(g), "\t", parent[k] or "", "\t",
+                op ~= nil and op.symbol or "", "\t",
+                op ~= nil and tostring(op.value) or "", "\n")
+        end
+        fh:write("heap\t", tostring(#heap), "\n")
+        for i = 1, #heap do
+            local item = heap[i]
+            fh:write(item.k, "\t", tostring(item.g), "\n")
+        end
+        fh:close()
+
+        local ok = os.rename(tmp, CHECKPOINT_FILE)
+        if not ok then
+            os.remove(CHECKPOINT_FILE)
+            os.rename(tmp, CHECKPOINT_FILE)
+        end
+    end
+
+    -- -----------------------------------------------------------------------
     -- 反向 A*: 允许分数与负数中间值
     -- -----------------------------------------------------------------------
 
+    local restored = loadCheckpoint()
     local startH = heuristic(start)
-    if nKey ~= nil and startH < bestCost then
+    if not restored and nKey ~= nil and startH < bestCost then
         best[nKey] = 0
         heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
     end
 
-    local pops = 0
     while #heap > 0 do
         local item = heapPop(heap, less)
         if item.f >= bestCost then
@@ -1112,7 +1396,8 @@ local function shortestExpression(A, N)
             local t = os.clock() - clock0
             if t >= nextReport then
                 report(false)
-                nextReport = t + REPORT_INTERVAL
+                saveCheckpoint()
+                nextReport = (os.clock() - clock0) + REPORT_INTERVAL
             end
         end
 
@@ -1142,6 +1427,7 @@ local function shortestExpression(A, N)
     local ops = assemble()
     if ops ~= nil then
         report(true, string.format("[t=%ss] 已证明最优: ", stamp()))
+        os.remove(CHECKPOINT_FILE)
         return
     end
 
@@ -1151,6 +1437,7 @@ local function shortestExpression(A, N)
 
     local c, e = fallbackExpression(A, N, hasOne)
     emit(c, e)
+    os.remove(CHECKPOINT_FILE)
 end
 
 -- ---------------------------------------------------------------------------
