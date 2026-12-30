@@ -1170,7 +1170,7 @@ local function shortestExpression(A, N, fText)
             return nil
         end
 
-        if nextLine() ~= "v1" then
+        if nextLine() ~= "v2" then
             return fail()
         end
         local headLine = nextLine()
@@ -1243,6 +1243,9 @@ local function shortestExpression(A, N, fText)
             return fail()
         end
         local rbest, rparent, rparentOp = {}, {}, {}
+        io.stderr:write(string.format("正在读取检查点: 状态 %d ...\n", bcount))
+        io.stderr:flush()
+        local nextMsg = os.clock() + 1
         for i = 1, bcount do
             local line = nextLine()
             if line == nil then
@@ -1268,6 +1271,11 @@ local function shortestExpression(A, N, fText)
                 end
                 rparentOp[k] = { symbol = f[4], value = v }
             end
+            if os.clock() >= nextMsg then
+                io.stderr:write(string.format("  状态 %d / %d\n", i, bcount))
+                io.stderr:flush()
+                nextMsg = os.clock() + 1
+            end
         end
 
         local heapLine = nextLine()
@@ -1286,6 +1294,9 @@ local function shortestExpression(A, N, fText)
         local oldCost = bestCost
         bestCost = savedCost
         local rheap = {}
+        io.stderr:write(string.format("正在读取检查点: 堆 %d ...\n", hcount))
+        io.stderr:flush()
+        nextMsg = os.clock() + 1
         for i = 1, hcount do
             local line = nextLine()
             if line == nil then
@@ -1295,17 +1306,17 @@ local function shortestExpression(A, N, fText)
             local f = splitTabs(line)
             local k = f[1]
             local g = tonumber(f[2] or "")
-            if k == nil or k == "" or g == nil then
+            local fv = tonumber(f[3] or "")
+            if k == nil or k == "" or g == nil or fv == nil then
                 bestCost = oldCost
                 return fail()
             end
-            local x = parseFracKey(k)
-            if x == nil then
-                bestCost = oldCost
-                return fail()
+            rheap[i] = { k = k, g = g, f = fv }
+            if os.clock() >= nextMsg then
+                io.stderr:write(string.format("  堆 %d / %d\n", i, hcount))
+                io.stderr:flush()
+                nextMsg = os.clock() + 1
             end
-            local h = heuristic(x)
-            rheap[i] = { x = x, k = k, g = g, f = g + h }
         end
         fh:close()
 
@@ -1329,8 +1340,9 @@ local function shortestExpression(A, N, fText)
         if fh == nil then
             return
         end
+        local t0 = os.clock()
 
-        fh:write("v1\n")
+        fh:write("v2\n")
         local head = { "A", tostring(#A) }
         for i = 1, #A do
             head[#head + 1] = tostring(A[i])
@@ -1370,7 +1382,7 @@ local function shortestExpression(A, N, fText)
         fh:write("heap\t", tostring(#heap), "\n")
         for i = 1, #heap do
             local item = heap[i]
-            fh:write(item.k, "\t", tostring(item.g), "\n")
+            fh:write(item.k, "\t", tostring(item.g), "\t", tostring(item.f), "\n")
         end
         fh:close()
 
@@ -1378,6 +1390,11 @@ local function shortestExpression(A, N, fText)
         if not ok then
             os.remove(CHECKPOINT_FILE)
             os.rename(tmp, CHECKPOINT_FILE)
+        end
+        local dt = os.clock() - t0
+        if dt >= 1 then
+            io.stderr:write(string.format("已保存检查点: 状态 %d, 耗时 %.1fs\n", count, dt))
+            io.stderr:flush()
         end
     end
 
@@ -1421,13 +1438,23 @@ local function shortestExpression(A, N, fText)
             local t = os.clock() - clock0
             if t >= nextReport then
                 report(false)
+                local saveStart = os.clock()
                 saveCheckpoint()
-                nextReport = (os.clock() - clock0) + REPORT_INTERVAL
+                local saveTime = os.clock() - saveStart
+                local wait = REPORT_INTERVAL
+                if saveTime * 10 > wait then
+                    wait = saveTime * 10
+                end
+                nextReport = (os.clock() - clock0) + wait
             end
         end
 
         local u, g, uk = item.x, item.g, item.k
-        if best[uk] == g then
+        if u == nil then
+            u = parseFracKey(uk)
+            item.x = u
+        end
+        if u ~= nil and best[uk] == g then
             consider(u, g)
 
             local ng = g + 1
