@@ -487,69 +487,6 @@ local function makeGrowthHeuristic(Amax)
     end
 end
 
--- 构造从 0 出发两步内可达的正整数集合。
--- q<=80 时启用，避免 O(q^2) 预处理在大输入时造成额外负担。
-local function makeTwoStepSet(A, ALimbs)
-    local oneStep = {}
-    for _, a in ipairs(A) do
-        oneStep[a] = true
-    end
-
-    if #A > 80 then
-        return oneStep, nil
-    end
-
-    local twoStep = {}
-    local function markSmall(x)
-        if x > 0 then
-            twoStep[x] = true
-        end
-    end
-    local function markBig(l)
-        local v = makeValue(l)
-        if type(v) == "number" then
-            markSmall(v)
-        else
-            twoStep[v.key] = true
-        end
-    end
-
-    for i = 1, #A do
-        local a = A[i]
-        local aL = ALimbs[i]
-        for j = 1, #A do
-            local b = A[j]
-            local bL = ALimbs[j]
-
-            -- a+b
-            if a <= MAXINT - b then
-                markSmall(a + b)
-            else
-                markBig(addLimbs(aL, bL))
-            end
-
-            -- a-b，结果必须非负；0 不需要放入集合。
-            if a > b then
-                markSmall(a - b)
-            end
-
-            -- a*b
-            if a <= MAXINT // b then
-                markSmall(a * b)
-            else
-                markBig(mulLimbs(aL, bL))
-            end
-
-            -- a/b，必须整除。
-            if a % b == 0 then
-                markSmall(a // b)
-            end
-        end
-    end
-
-    return oneStep, twoStep
-end
-
 local function makeExpression(ops)
     local parts = { "0" }
     local leftParens = 0
@@ -589,8 +526,7 @@ end
 
 -- 前向 BFS 表：distF[x] 为从 0 到 x（所有中间值不超过 cap）的最少步数。
 local FORWARD_CAP = 1000000
-local MAX_POPS = 80000
-local MAX_STATES = 400000
+local MAX_STATES = 1000000
 
 local function makeForwardTable(A, cap)
     local distF = { [0] = 0 }
@@ -859,7 +795,14 @@ local function buildByRadix(A, N, distD, digitCap)
 end
 
 local function shortestExpression(A, N)
+    local function emit(cost, expr)
+        io.write("Minimum operations: ", tostring(cost), "\n")
+        io.write("Expression: ", expr, "\n")
+        io.flush()
+    end
+
     if N == 0 then
+        emit(0, "0")
         return 0, "0", true, 0
     end
 
@@ -873,34 +816,171 @@ local function shortestExpression(A, N)
     end
 
     if contains[N] then
+        emit(1, "(0+" .. tostring(N) .. ")")
         return 1, "(0+" .. tostring(N) .. ")", true, 1
     end
 
     if A[#A] == 1 then
         local c, e = fallbackExpression(A, N, true)
+        emit(c, e)
         return c, e, true, c
     end
 
     local Amax = A[#A]
     local ALimbs = constLimbsList(A)
-    local h1Small = makeGrowthHeuristic(Amax)
-    local oneStep, twoStep = makeTwoStepSet(A, ALimbs)
+    local MLimbs = ALimbs[#A]
 
-    -- 前向 BFS 表：小值直接给出可行解，并作为反向搜索的汇合目标。
+    -- -----------------------------------------------------------------------
+    -- 有理数状态: 值 = (neg ? -1 : 1) * num / den, num、den 为非负 limb 数组,
+    -- 空数组表示 0, den 恒 >= 1, 并尽量约分。
+    -- -----------------------------------------------------------------------
+
+    local function signedAdd(negA, a, negB, b)
+        if negA == negB then
+            return negA, addLimbs(a, b)
+        end
+        local c = cmpLimbs(a, b)
+        if c == 0 then
+            return false, {}
+        end
+        if c > 0 then
+            return negA, subLimbs(a, b)
+        end
+        return negB, subLimbs(b, a)
+    end
+
+    local function reduce(neg, num, den)
+        trimLimbs(num)
+        trimLimbs(den)
+        if #num == 0 then
+            return { neg = false, num = {}, den = { 1 } }
+        end
+        if #den == 0 then
+            den = { 1 }
+        end
+        -- 分母只由常数相乘得到, 因此用常数因式约分即可覆盖绝大多数情况。
+        local round = 0
+        local changed = true
+        while changed and round < 20 do
+            changed = false
+            round = round + 1
+            for i = 1, #A do
+                local a = A[i]
+                if a > 1 then
+                    local aL = ALimbs[i]
+                    local qd, rd = divmodBigConst(den, a, aL)
+                    if rd == 0 then
+                        local qn, rn = divmodBigConst(num, a, aL)
+                        if rn == 0 then
+                            den = qd
+                            num = qn
+                            changed = true
+                            if #num == 0 then
+                                return { neg = false, num = {}, den = { 1 } }
+                            end
+                            if #den == 0 then
+                                den = { 1 }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return { neg = neg, num = num, den = den }
+    end
+
+    local function fracKey(f)
+        local k = f.key
+        if k ~= nil then
+            return k
+        end
+        local numKey = #f.num == 0 and "0" or table.concat(f.num, ",")
+        k = (f.neg and "-" or "") .. numKey .. "/" .. table.concat(f.den, ",")
+        f.key = k
+        return k
+    end
+
+    -- u ± a = (num ± a*den) / den
+    local function addConst(f, sign, a, aL)
+        local ad = mulLimbs(f.den, aL)
+        local neg, num = signedAdd(f.neg, f.num, sign < 0, ad)
+        return reduce(neg, num, f.den)
+    end
+
+    -- (num/den) * a
+    local function mulConst(f, a, aL)
+        local qd, rd = divmodBigConst(f.den, a, aL)
+        if rd == 0 then
+            return reduce(f.neg, f.num, qd)
+        end
+        return reduce(f.neg, mulLimbs(f.num, aL), f.den)
+    end
+
+    -- (num/den) / a; 整数阶段要求整除, 有理数阶段总是允许
+    local allowFrac = false
+    local function divConst(f, a, aL)
+        if #f.num == 0 then
+            return f
+        end
+        local qn, rn = divmodBigConst(f.num, a, aL)
+        if rn == 0 then
+            return reduce(f.neg, qn, f.den)
+        end
+        if not allowFrac then
+            return nil
+        end
+        return reduce(f.neg, f.num, mulLimbs(f.den, aL))
+    end
+
+    local minLimbs = limbsFromInt(1)
+    local start = reduce(false, limbsFromInt(N), minLimbs)
+    local nKey = fracKey(start)
+
+    -- -----------------------------------------------------------------------
+    -- 上界与前向表
+    -- -----------------------------------------------------------------------
+
     local cap = FORWARD_CAP
     local distF = makeForwardTable(A, cap)
-
     local distD, digitCap = makeDigitTable(A)
     local radixCost, radixOps = buildByRadix(A, N, distD, digitCap)
 
     local fallbackCost = hasOne and N or (N + 1)
     local bestCost, bestOps = fallbackCost, nil
+    if fallbackCost <= 1000000 then
+        bestOps = {}
+        if hasOne then
+            for i = 1, N do
+                bestOps[i] = { symbol = "+", value = 1 }
+            end
+        else
+            local a = A[1]
+            for i = 1, N do
+                bestOps[i] = { symbol = "+", value = a }
+            end
+            bestOps[N + 1] = { symbol = "/", value = a }
+        end
+    end
     if radixCost ~= nil and radixCost < bestCost then
         bestCost, bestOps = radixCost, radixOps
     end
 
-    local meetValue, meetG = nil, nil
-    local function consider(v, g)
+    local meetKey, meetValue, meetG = nil, nil, nil
+    local parent, parentOp = {}, {}
+    local best, heap = {}, {}
+
+    local function asSmallInt(f)
+        if f.neg or #f.den ~= 1 or f.den[1] ~= 1 then
+            return nil
+        end
+        return trySmall(f.num)
+    end
+
+    local function consider(f, g)
+        local v = asSmallInt(f)
+        if v == nil then
+            return
+        end
         local d = distF[v]
         if d == nil then
             return
@@ -909,98 +989,41 @@ local function shortestExpression(A, N)
         if total < bestCost then
             bestCost = total
             bestOps = nil
+            meetKey = fracKey(f)
             meetValue = v
             meetG = g
         end
     end
 
-    if distF[N] ~= nil then
-        consider(N, 0)
-    end
+    consider(start, 0)
 
     if bestCost > 1000000 then
-        error(string.format("表达式过长（至少 %d 步），请检查常数与目标数", bestCost))
+        error(string.format("表达式过长(至少 %d 步), 请检查常数与目标数", bestCost))
     end
 
-    -- 大 N 时分搜索值域做投影：反向状态超过 N*M^2 后几乎不可能更优，
-    -- 剪掉它们既控制大整数运算开销，也避免内存膨胀。小 N 保持精确搜索。
-    local popLimit = MAX_POPS
-    local stateLimit = MAX_STATES
-    local magCap = nil
-    if N > FORWARD_CAP then
-        if N <= 1000000000000 then
-            popLimit = 400000
-        elseif N <= 1000000000000000 then
-            popLimit = 200000
-        else
-            popLimit = 100000
-        end
-        stateLimit = popLimit * 2
-        local lastLimbs = ALimbs[#A]
-        magCap = mulValueConst(mulValueConst(N, Amax, lastLimbs), Amax, lastLimbs)
-    end
-
-    local MLimbs = ALimbs[#A]
-    local powM = { limbsFromInt(1) }
+    local powM = { minLimbs }
     local function ensurePow(k)
         while #powM <= k do
             powM[#powM + 1] = mulLimbs(powM[#powM], MLimbs)
         end
     end
 
-    local function h1Big(l)
-        local top = l[#l]
-        local logx = math.log(top) + (#l - 1) * math.log(BASE)
-        local k = math.floor(logx / math.log(Amax))
-        if k < 1 then
-            k = 1
+    -- 下界: |x| <= Amax^k, 即 |num| <= Amax^k * den
+    local function heuristic(f)
+        if #f.num == 0 then
+            return 0
         end
-        ensurePow(k + 1)
-        while cmpLimbs(powM[k], l) < 0 do
+        local k = 1
+        ensurePow(k)
+        while cmpLimbs(f.num, mulLimbs(powM[k], f.den)) > 0 do
             k = k + 1
+            if k >= bestCost then
+                return k
+            end
             ensurePow(k)
-        end
-        while k > 1 and cmpLimbs(powM[k - 1], l) >= 0 do
-            k = k - 1
         end
         return k
     end
-
-    local function heuristic(v)
-        if type(v) == "number" then
-            local h = h1Small(v)
-            if twoStep ~= nil then
-                local h2
-                if v == 0 then
-                    h2 = 0
-                elseif oneStep[v] then
-                    h2 = 1
-                elseif twoStep[v] then
-                    h2 = 2
-                else
-                    h2 = 3
-                end
-                if h2 > h then
-                    h = h2
-                end
-            end
-            return h
-        end
-
-        local h = h1Big(v.limbs)
-        if twoStep ~= nil then
-            local h2 = twoStep[v.key] and 2 or 3
-            if h2 > h then
-                h = h2
-            end
-        end
-        return h
-    end
-
-    local best = {}
-    local parent = {}
-    local parentOp = {}
-    local heap = {}
 
     local function less(x, y)
         if x.f ~= y.f then
@@ -1009,34 +1032,26 @@ local function shortestExpression(A, N)
         if x.g ~= y.g then
             return x.g > y.g
         end
-        local tx, ty = type(x.k), type(y.k)
-        if tx ~= ty then
-            return tx < ty
-        end
         return x.k < y.k
     end
 
     local stateCount = 0
     local overCap = false
     local function relax(v, ng, fromKey, symbol, opValue)
-        if ng >= bestCost then
+        if v == nil or ng >= bestCost then
             return
         end
-        if stateCount > stateLimit then
-            overCap = true
-            return
-        end
-        if magCap ~= nil and cmpValue(v, magCap) > 0 then
+        if stateCount > MAX_STATES then
             overCap = true
             return
         end
 
         local h = heuristic(v)
-        if h >= bestCost - ng then
+        if ng + h >= bestCost then
             return
         end
 
-        local k = valueKey(v)
+        local k = fracKey(v)
         local old = best[k]
         if old == nil or ng < old then
             if old == nil then
@@ -1049,17 +1064,109 @@ local function shortestExpression(A, N)
         end
     end
 
-    local startH = heuristic(N)
-    if startH < bestCost then
-        best[N] = 0
-        heapPush(heap, { x = N, k = N, g = 0, f = startH }, less)
+    -- -----------------------------------------------------------------------
+    -- 结果渲染与周期输出
+    -- -----------------------------------------------------------------------
+
+    local function assemble()
+        if meetValue ~= nil and meetG + distF[meetValue] == bestCost then
+            local fwd = forwardPathFromTable(distF, A, meetValue, cap)
+            if fwd ~= nil and #fwd == distF[meetValue] then
+                local ops = {}
+                for i = 1, #fwd do
+                    ops[#ops + 1] = fwd[i]
+                end
+                local state = meetKey
+                local guard = 0
+                while state ~= nKey do
+                    local op = parentOp[state]
+                    local p = parent[state]
+                    if op == nil or p == nil then
+                        return nil
+                    end
+                    ops[#ops + 1] = op
+                    state = p
+                    guard = guard + 1
+                    if guard > bestCost then
+                        return nil
+                    end
+                end
+                if #ops == bestCost then
+                    return ops
+                end
+            end
+        end
+        if bestOps ~= nil and #bestOps == bestCost then
+            return bestOps
+        end
+        return nil
     end
 
-    -- 反向 A*：目标是 0，或任何已由前向 BFS 求出精确距离的小值（汇合）。
-    local pops = 0
+    local function render()
+        local ops = assemble()
+        if ops == nil then
+            return nil
+        end
+        return makeExpression(ops)
+    end
+
+    local clock0 = os.clock()
+    local nextReport = 1.0
+    local reportedCost = nil
+    local REPORT_INTERVAL = 10.0
+    local PHASE1_POPS = 300000
+
+    local function stamp()
+        return string.format("%.1f", os.clock() - clock0)
+    end
+
+    -- 首次输出用标准三行格式, 之后每次带上时间戳与是否改进。
+    local function report(isFinal, finalTag)
+        local expr = render()
+        if reportedCost == nil then
+            if expr ~= nil then
+                io.write("Minimum operations: ", tostring(bestCost), "\n")
+                io.write("Expression: ", expr, "\n")
+                reportedCost = bestCost
+            end
+            if isFinal then
+                io.write(finalTag, tostring(bestCost), " 步\n")
+            end
+        elseif isFinal then
+            local improved = bestCost < reportedCost
+            io.write(finalTag, tostring(bestCost), " 步", improved and " (改进)" or "", "\n")
+            if improved and expr ~= nil then
+                io.write("Expression: ", expr, "\n")
+            end
+            reportedCost = bestCost
+        elseif bestCost < reportedCost then
+            io.write(string.format("[t=%ss] Minimum operations: %d (改进)\n", stamp(), bestCost))
+            if expr ~= nil then
+                io.write("Expression: ", expr, "\n")
+            end
+            reportedCost = bestCost
+        else
+            io.write(string.format("[t=%ss] 仍未改进: %d 步\n", stamp(), bestCost))
+        end
+        io.flush()
+    end
+
+    -- -----------------------------------------------------------------------
+    -- 反向 A*: 允许分数与负数中间值
+    -- -----------------------------------------------------------------------
+
+    local startH = heuristic(start)
     local proven = false
-    local extended = false
+    if nKey ~= nil and startH < bestCost then
+        best[nKey] = 0
+        heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
+    end
+
+    local pops = 0
     while #heap > 0 do
+        if overCap then
+            break
+        end
         local item = heapPop(heap, less)
         if item.f >= bestCost then
             proven = true
@@ -1067,22 +1174,36 @@ local function shortestExpression(A, N)
         end
 
         pops = pops + 1
-        if pops > popLimit then
-            -- 下界已很接近当前最好解时，追加预算以尽量给出“已证明最优”的结论。
-            local bound = #heap > 0 and heap[1].f or bestCost
-            if not extended and bestCost - bound <= 3 and popLimit < 1000000 then
-                popLimit = popLimit * 3
-                extended = true
-            else
-                break
+        if not allowFrac and pops >= PHASE1_POPS then
+            -- 整数阶段先给出较紧上界, 之后放开分数与负数继续搜索。
+            local ops1 = assemble()
+            if ops1 ~= nil then
+                bestOps = ops1
+            end
+            meetKey, meetValue, meetG = nil, nil, nil
+            allowFrac = true
+            if #heap == 0 then
+                best = {}
+                parent = {}
+                parentOp = {}
+                heap = {}
+                stateCount = 0
+                overCap = false
+                best[nKey] = 0
+                heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
+            end
+        end
+        if pops % 16 == 0 then
+            local t = os.clock() - clock0
+            if t >= nextReport then
+                report(false)
+                nextReport = t + REPORT_INTERVAL
             end
         end
 
         local u, g, uk = item.x, item.g, item.k
         if best[uk] == g then
-            if type(u) == "number" then
-                consider(u, g)
-            end
+            consider(u, g)
 
             local ng = g + 1
             if ng < bestCost then
@@ -1090,26 +1211,14 @@ local function shortestExpression(A, N)
                     local a = A[i]
                     local aL = ALimbs[i]
 
-                    -- 逆向 u -> u-a：撤销正向 +a。
-                    if type(u) == "number" then
-                        if u >= a then
-                            relax(u - a, ng, uk, "+", a)
-                        end
-                    else
-                        relax(subValueConst(u, a, aL), ng, uk, "+", a)
-                    end
-
-                    -- 逆向 u -> u+a：撤销正向 -a。
-                    relax(addValueConst(u, a, aL), ng, uk, "-", a)
-
-                    -- 逆向 u -> u/a：撤销正向 *a，要求整除。
-                    local v = divValueConst(u, a, aL)
-                    if v ~= nil then
-                        relax(v, ng, uk, "*", a)
-                    end
-
-                    -- 逆向 u -> u*a：撤销正向 /a。
-                    relax(mulValueConst(u, a, aL), ng, uk, "/", a)
+                    -- 逆向 u -> u-a: 撤销正向 +a
+                    relax(addConst(u, -1, a, aL), ng, uk, "+", a)
+                    -- 逆向 u -> u+a: 撤销正向 -a
+                    relax(addConst(u, 1, a, aL), ng, uk, "-", a)
+                    -- 逆向 u -> u/a: 撤销正向 *a
+                    relax(divConst(u, a, aL), ng, uk, "*", a)
+                    -- 逆向 u -> u*a: 撤销正向 /a
+                    relax(mulConst(u, a, aL), ng, uk, "/", a)
                 end
             end
         end
@@ -1119,7 +1228,6 @@ local function shortestExpression(A, N)
         proven = true
     end
 
-    -- 堆顶是剩余状态中最小的 f，可作为最优步数的下界。
     local lowerBound = nil
     if #heap > 0 then
         lowerBound = heap[1].f
@@ -1128,43 +1236,24 @@ local function shortestExpression(A, N)
         lowerBound = bestCost
     end
 
-    -- 优先使用汇合解：前向表路径 + 反向父链。
-    if meetValue ~= nil and meetG + distF[meetValue] == bestCost then
-        local ops = forwardPathFromTable(distF, A, meetValue, cap)
-        if ops ~= nil and #ops == distF[meetValue] then
-            local state = meetValue
-            local guard = 0
-            local ok = true
-            while state ~= N do
-                local op = parentOp[state]
-                local p = parent[state]
-                if op == nil or p == nil then
-                    ok = false
-                    break
-                end
-                ops[#ops + 1] = op
-                state = p
-                guard = guard + 1
-                if guard > bestCost then
-                    ok = false
-                    break
-                end
-            end
-            if ok and #ops == bestCost then
-                return bestCost, makeExpression(ops), proven, lowerBound
-            end
+    local ops = assemble()
+    if ops ~= nil then
+        local tag
+        if proven then
+            tag = string.format("[t=%ss] 已证明最优: ", stamp())
+        else
+            tag = string.format("[t=%ss] 搜索结束(状态上限/预算), 当前最好: ", stamp())
         end
-    end
-
-    if bestOps ~= nil and #bestOps == bestCost then
-        return bestCost, makeExpression(bestOps), proven, lowerBound
+        report(true, tag)
+        return bestCost, makeExpression(ops), proven, lowerBound
     end
 
     if bestCost > 100000 then
-        error(string.format("表达式过长（至少 %d 步），请检查常数与目标数", bestCost))
+        error(string.format("表达式过长(至少 %d 步), 请检查常数与目标数", bestCost))
     end
 
     local c, e = fallbackExpression(A, N, hasOne)
+    emit(c, e)
     return c, e, true, c
 end
 
@@ -1255,18 +1344,19 @@ local function main()
     local A, N = parseInput()
 
     local f = frobenius(A)
+    io.write("Frobenius: ", valueToString(f), "\n")
+    io.flush()
+
+    -- 搜索过程自己负责输出: 首个结果立即打印, 之后每 10 秒打印最新结果。
     local steps, expression, proven, lowerBound = shortestExpression(A, N)
 
-    io.write("Frobenius: ", valueToString(f), "\n")
-    io.write("Minimum operations: ", tostring(steps), "\n")
-    io.write("Expression: ", expression, "\n")
     if not proven then
         local boundText = "下界未知"
         if lowerBound ~= nil then
             boundText = "下界 " .. tostring(lowerBound) .. " 步"
         end
         io.stderr:write(string.format(
-            "WARN: 搜索达到预算上限,当前最好 %d 步,%s,未证明最优。\n",
+            "WARN: 已停止搜索, 当前最好 %d 步, %s, 未证明最优。\n",
             steps, boundText))
     end
 end
