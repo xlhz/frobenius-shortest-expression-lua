@@ -459,6 +459,7 @@ end
 -- 前向 BFS 表：distF[x] 为从 0 到 x（所有中间值不超过 cap）的最少步数。
 local FORWARD_CAP = 1000000
 local CHECKPOINT_FILE = "search_checkpoint.txt"
+local ANSWER_FILE = "answer.txt"
 
 local function splitTabs(line)
     local out = {}
@@ -775,12 +776,34 @@ local function buildByRadix(A, N, distD, digitCap)
     return build(N)
 end
 
-local function shortestExpression(A, N)
+local function shortestExpression(A, N, fText)
+    local function writeAnswer(cost, expr)
+        if expr == nil then
+            return
+        end
+        local tmp = ANSWER_FILE .. ".tmp"
+        local fh = io.open(tmp, "wb")
+        if fh == nil then
+            return
+        end
+        fh:write("Frobenius: ", tostring(fText), "\n")
+        fh:write("Minimum operations: ", tostring(cost), "\n")
+        fh:write("Expression: ", expr, "\n")
+        fh:close()
+        if not os.rename(tmp, ANSWER_FILE) then
+            os.remove(ANSWER_FILE)
+            os.rename(tmp, ANSWER_FILE)
+        end
+    end
+
     local function emit(cost, expr)
         io.write("Minimum operations: ", tostring(cost), "\n")
         io.write("Expression: ", expr, "\n")
         io.flush()
+        writeAnswer(cost, expr)
     end
+
+    os.remove(ANSWER_FILE)
 
     if N == 0 then
         emit(0, "0")
@@ -1121,6 +1144,7 @@ local function shortestExpression(A, N)
             io.write(string.format("[t=%ss] 仍未改进: %d 步\n", stamp(), bestCost))
         end
         io.flush()
+        writeAnswer(bestCost, expr)
     end
 
     -- -----------------------------------------------------------------------
@@ -1367,6 +1391,7 @@ local function shortestExpression(A, N)
         best[nKey] = 0
         heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
     end
+    writeAnswer(bestCost, render())
 
     while #heap > 0 do
         local item = heapPop(heap, less)
@@ -1527,11 +1552,12 @@ local function main()
     local A, N = parseInput()
 
     local f = frobenius(A)
-    io.write("Frobenius: ", valueToString(f), "\n")
+    local fText = valueToString(f)
+    io.write("Frobenius: ", fText, "\n")
     io.flush()
 
     -- 搜索过程自己负责输出: 首个结果立即打印, 之后每 10 秒打印最新结果。
-    shortestExpression(A, N)
+    shortestExpression(A, N, fText)
 end
 
 local ok, err = pcall(main)
