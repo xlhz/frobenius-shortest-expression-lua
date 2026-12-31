@@ -1165,39 +1165,41 @@ local function shortestExpression(A, N, fText)
             end
             return line
         end
-        local function fail()
+        local function fail(reason)
             fh:close()
+            io.stderr:write("检查点无效, 已忽略: ", reason, "\n")
+            io.stderr:flush()
             return nil
         end
 
         if nextLine() ~= "v2" then
-            return fail()
+            return fail("版本不是 v2")
         end
         local headLine = nextLine()
         if headLine == nil then
-            return fail()
+            return fail("头部不完整")
         end
         local hf = splitTabs(headLine)
         if hf[1] ~= "A" then
-            return fail()
+            return fail("头部格式错误")
         end
         local m = tonumber(hf[2])
         if m ~= #A or #hf ~= 2 + m then
-            return fail()
+            return fail("常数个数不匹配")
         end
         for i = 1, m do
             if tonumber(hf[2 + i]) ~= A[i] then
-                return fail()
+                return fail("常数内容不匹配")
             end
         end
 
         local metaLine = nextLine()
         if metaLine == nil then
-            return fail()
+            return fail("meta 行缺失")
         end
         local mf = splitTabs(metaLine)
         if mf[1] ~= "meta" or #mf < 8 then
-            return fail()
+            return fail("meta 行格式错误")
         end
         local savedCost = tonumber(mf[2])
         local savedFrac = mf[3] == "1"
@@ -1207,7 +1209,7 @@ local function shortestExpression(A, N, fText)
         local savedMeetValue = mf[7] ~= "" and tonumber(mf[7]) or nil
         local savedMeetG = mf[8] ~= "" and tonumber(mf[8]) or nil
         if savedCost == nil or savedPops == nil or opsCount == nil or opsCount < 0 then
-            return fail()
+            return fail("meta 数值无效")
         end
 
         local savedOps = nil
@@ -1216,15 +1218,15 @@ local function shortestExpression(A, N, fText)
             for i = 1, opsCount do
                 local opLine = nextLine()
                 if opLine == nil then
-                    return fail()
+                    return fail("操作序列不完整")
                 end
                 local of = splitTabs(opLine)
                 if #of < 2 then
-                    return fail()
+                    return fail("操作序列格式错误")
                 end
                 local v = tonumber(of[2])
                 if of[1] == "" or v == nil then
-                    return fail()
+                    return fail("操作数值无效")
                 end
                 savedOps[i] = { symbol = of[1], value = v }
             end
@@ -1232,15 +1234,15 @@ local function shortestExpression(A, N, fText)
 
         local bestLine = nextLine()
         if bestLine == nil then
-            return fail()
+            return fail("缺少状态段")
         end
         local bf = splitTabs(bestLine)
         if bf[1] ~= "best" then
-            return fail()
+            return fail("状态段格式错误")
         end
         local bcount = tonumber(bf[2])
         if bcount == nil or bcount < 0 then
-            return fail()
+            return fail("状态数无效")
         end
         local rbest, rparent, rparentOp = {}, {}, {}
         io.stderr:write(string.format("正在读取检查点: 状态 %d ...\n", bcount))
@@ -1249,16 +1251,16 @@ local function shortestExpression(A, N, fText)
         for i = 1, bcount do
             local line = nextLine()
             if line == nil then
-                return fail()
+                return fail("状态段不完整(可能上次保存时被中断或磁盘写满)")
             end
             local f = splitTabs(line)
             if #f < 5 then
-                return fail()
+                return fail("状态行格式错误")
             end
             local k = f[1]
             local g = tonumber(f[2])
             if k == "" or g == nil then
-                return fail()
+                return fail("状态键/步数无效")
             end
             rbest[k] = g
             if f[3] ~= "" then
@@ -1267,7 +1269,7 @@ local function shortestExpression(A, N, fText)
             if f[4] ~= "" and f[5] ~= "" then
                 local v = tonumber(f[5])
                 if v == nil then
-                    return fail()
+                    return fail("状态操作数值无效")
                 end
                 rparentOp[k] = { symbol = f[4], value = v }
             end
@@ -1280,15 +1282,15 @@ local function shortestExpression(A, N, fText)
 
         local heapLine = nextLine()
         if heapLine == nil then
-            return fail()
+            return fail("缺少堆段(可能上次保存时被中断或磁盘写满)")
         end
         local hhf = splitTabs(heapLine)
         if hhf[1] ~= "heap" then
-            return fail()
+            return fail("堆段格式错误")
         end
         local hcount = tonumber(hhf[2])
         if hcount == nil or hcount < 0 then
-            return fail()
+            return fail("堆大小无效")
         end
 
         local oldCost = bestCost
@@ -1301,7 +1303,7 @@ local function shortestExpression(A, N, fText)
             local line = nextLine()
             if line == nil then
                 bestCost = oldCost
-                return fail()
+                return fail("堆段不完整(可能上次保存时被中断或磁盘写满)")
             end
             local f = splitTabs(line)
             local k = f[1]
@@ -1309,7 +1311,7 @@ local function shortestExpression(A, N, fText)
             local fv = tonumber(f[3] or "")
             if k == nil or k == "" or g == nil or fv == nil then
                 bestCost = oldCost
-                return fail()
+                return fail("堆行格式错误")
             end
             rheap[i] = { k = k, g = g, f = fv }
             if os.clock() >= nextMsg then
@@ -1336,18 +1338,30 @@ local function shortestExpression(A, N, fText)
 
     local function saveCheckpoint()
         local tmp = CHECKPOINT_FILE .. ".tmp"
-        local fh = io.open(tmp, "wb")
+        local fh, openErr = io.open(tmp, "wb")
         if fh == nil then
+            io.stderr:write("保存检查点失败, 已保留旧检查点: ", tostring(openErr), "\n")
+            io.stderr:flush()
             return
         end
         local t0 = os.clock()
+        local werr = nil
+        local function w(...)
+            if werr ~= nil then
+                return
+            end
+            local ok, err = fh:write(...)
+            if ok == nil then
+                werr = err or "write failed"
+            end
+        end
 
-        fh:write("v2\n")
+        w("v2\n")
         local head = { "A", tostring(#A) }
         for i = 1, #A do
             head[#head + 1] = tostring(A[i])
         end
-        fh:write(table.concat(head, "\t"), "\n")
+        w(table.concat(head, "\t"), "\n")
 
         local opCount = bestOps ~= nil and #bestOps or 0
         local meta = {
@@ -1360,11 +1374,11 @@ local function shortestExpression(A, N, fText)
             meetValue ~= nil and tostring(meetValue) or "",
             meetG ~= nil and tostring(meetG) or "",
         }
-        fh:write(table.concat(meta, "\t"), "\n")
+        w(table.concat(meta, "\t"), "\n")
         if bestOps ~= nil then
             for i = 1, #bestOps do
                 local op = bestOps[i]
-                fh:write(op.symbol, "\t", tostring(op.value), "\n")
+                w(op.symbol, "\t", tostring(op.value), "\n")
             end
         end
 
@@ -1372,24 +1386,48 @@ local function shortestExpression(A, N, fText)
         for _ in pairs(best) do
             count = count + 1
         end
-        fh:write("best\t", tostring(count), "\n")
+        w("best\t", tostring(count), "\n")
         for k, g in pairs(best) do
+            if werr ~= nil then
+                break
+            end
             local op = parentOp[k]
-            fh:write(k, "\t", tostring(g), "\t", parent[k] or "", "\t",
+            w(k, "\t", tostring(g), "\t", parent[k] or "", "\t",
                 op ~= nil and op.symbol or "", "\t",
                 op ~= nil and tostring(op.value) or "", "\n")
         end
-        fh:write("heap\t", tostring(#heap), "\n")
+        w("heap\t", tostring(#heap), "\n")
         for i = 1, #heap do
+            if werr ~= nil then
+                break
+            end
             local item = heap[i]
-            fh:write(item.k, "\t", tostring(item.g), "\t", tostring(item.f), "\n")
+            w(item.k, "\t", tostring(item.g), "\t", tostring(item.f), "\n")
         end
-        fh:close()
+        local closed, closeErr = fh:close()
+        if werr ~= nil or not closed then
+            os.remove(tmp)
+            io.stderr:write("保存检查点失败(磁盘空间不足?), 已保留旧检查点: ", tostring(werr or closeErr), "\n")
+            io.stderr:flush()
+            return
+        end
 
-        local ok = os.rename(tmp, CHECKPOINT_FILE)
-        if not ok then
-            os.remove(CHECKPOINT_FILE)
-            os.rename(tmp, CHECKPOINT_FILE)
+        if not os.rename(tmp, CHECKPOINT_FILE) then
+            local bak = CHECKPOINT_FILE .. ".prev"
+            os.remove(bak)
+            local hadOld = os.rename(CHECKPOINT_FILE, bak)
+            if not os.rename(tmp, CHECKPOINT_FILE) then
+                if hadOld then
+                    os.rename(bak, CHECKPOINT_FILE)
+                end
+                os.remove(tmp)
+                io.stderr:write("保存检查点失败, 已保留旧检查点\n")
+                io.stderr:flush()
+                return
+            end
+            if hadOld then
+                os.remove(bak)
+            end
         end
         local dt = os.clock() - t0
         if dt >= 1 then
