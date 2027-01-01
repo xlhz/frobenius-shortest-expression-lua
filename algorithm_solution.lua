@@ -665,10 +665,12 @@ local function ratToString(a)
 end
 
 local MAX_POW_DIGITS = 1200000
-local HUGE_CONFIRMED = false
+local HUGE_CONFIRMED = {}
+local PY_POW_MIN_DIGITS = 20000
 
-local function confirmHuge(warning)
-    if HUGE_CONFIRMED then
+local function confirmHuge(warning, key)
+    key = key or "pow"
+    if HUGE_CONFIRMED[key] then
         return true
     end
     io.stderr:write("警告: ", warning, "\n")
@@ -676,13 +678,85 @@ local function confirmHuge(warning)
     io.stderr:flush()
     local line = io.read("*l")
     if line ~= nil and line:lower():match("^%s*y") then
-        HUGE_CONFIRMED = true
+        HUGE_CONFIRMED[key] = true
         return true
     end
     io.stdout:flush()
     io.stderr:write("已取消.\n")
     io.stderr:flush()
     os.exit(0)
+end
+
+local function findPyHelper()
+    local a0 = (arg and arg[0]) or ""
+    local dir = a0:match("^(.*[\\/])") or ""
+    local cands = {}
+    if dir ~= "" then
+        cands[#cands + 1] = dir .. "bigpow.py"
+    end
+    cands[#cands + 1] = "bigpow.py"
+    for _, p in ipairs(cands) do
+        local f = io.open(p, "rb")
+        if f then
+            f:close()
+            return p
+        end
+    end
+    return nil
+end
+
+local function pythonPower(numLimbs, denLimbs, expStr)
+    if type(io.popen) ~= "function" then
+        return nil
+    end
+    local helper = findPyHelper()
+    if not helper then
+        return nil
+    end
+    local numStr = limbsToDecimal(numLimbs)
+    local denStr = (#denLimbs == 1 and denLimbs[1] == 1) and "1" or limbsToDecimal(denLimbs)
+    local inPath = os.tmpname()
+    local outPath = os.tmpname()
+    local fh = io.open(inPath, "wb")
+    if not fh then
+        return nil
+    end
+    fh:write(numStr, "\n", denStr, "\n", expStr, "\n")
+    fh:close()
+    local numRes, denRes
+    for _, py in ipairs({ "python", "python3" }) do
+        local cmd = string.format('%s "%s" "%s" "%s"', py, helper, inPath, outPath)
+        local okp, pf = pcall(io.popen, cmd, "r")
+        if okp and pf then
+            pf:read("*a")
+            pf:close()
+            local rf = io.open(outPath, "rb")
+            if rf then
+                local out = rf:read("*a")
+                rf:close()
+                if out and #out > 0 then
+                    local nl = out:find("\n", 1, true)
+                    if nl then
+                        local ns = out:sub(1, nl - 1)
+                        local rest = out:sub(nl + 1)
+                        local nl2 = rest:find("\n", 1, true)
+                        local ds = nl2 and rest:sub(1, nl2 - 1) or rest
+                        if #ns > 0 and #ds > 0 then
+                            numRes = limbsFromDecimal(ns)
+                            denRes = limbsFromDecimal(ds)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    os.remove(inPath)
+    os.remove(outPath)
+    if not numRes then
+        return nil
+    end
+    return numRes, denRes
 end
 
 local function powLimbsBigExp(base, expLimbs)
@@ -756,7 +830,16 @@ local function ratPow(base, expRat)
     local baseLog = lnum > lden and lnum or lden
     local e = trySmall(expMagnitude)
     if e == nil then
-        confirmHuge("指数为超大整数, 幂结果位数不可估量, 继续可能耗尽内存/时间")
+        local extra = findPyHelper() and ", 将优先调用 Python 加速" or ""
+        confirmHuge("指数为超大整数, 幂结果位数不可估量, 继续可能耗尽内存/时间" .. extra, "pow")
+        local t0 = os.clock()
+        local numPy, denPy = pythonPower(base.num, base.den, limbsToDecimal(expMagnitude))
+        if numPy then
+            local neg = base.neg and (expMagnitude[1] % 2 == 1)
+            io.stderr:write(string.format("Python 加速完成, 耗时 %.2fs\n", os.clock() - t0))
+            io.stderr:flush()
+            return { neg = neg, num = numPy, den = denPy }
+        end
         progressBegin()
         io.stderr:write("开始计算超大指数幂(每 2 秒心跳, 每 64 位报告一次进度)...\n")
         io.stderr:flush()
@@ -772,9 +855,22 @@ local function ratPow(base, expRat)
     local estDigits = e * baseLog
     local isBig = estDigits > MAX_POW_DIGITS
     if isBig then
+        local extra = findPyHelper() and ", 将优先调用 Python 加速" or ""
         confirmHuge(string.format(
-            "幂运算结果约 %d 位十进制数(超过保护上限 %d 位), 继续可能耗时很长/占用大量内存",
-            math.floor(estDigits) + 1, MAX_POW_DIGITS))
+            "幂运算结果约 %d 位十进制数(超过保护上限 %d 位), 继续可能耗时很长/占用大量内存%s",
+            math.floor(estDigits) + 1, MAX_POW_DIGITS, extra), "pow")
+    end
+    if estDigits >= PY_POW_MIN_DIGITS then
+        local t0 = os.clock()
+        local numPy, denPy = pythonPower(base.num, base.den, tostring(e))
+        if numPy then
+            local neg = base.neg and (e % 2 == 1)
+            io.stderr:write(string.format("Python 加速完成, 耗时 %.2fs\n", os.clock() - t0))
+            io.stderr:flush()
+            return { neg = neg, num = numPy, den = denPy }
+        end
+    end
+    if isBig then
         progressBegin()
         io.stderr:write(string.format(
             "开始计算幂: 预计结果约 %d 位, 指数二进制约 %d 步(每 2 秒心跳)...\n",
@@ -1616,7 +1712,7 @@ local function shortestExpression(A, N, fText)
         if lb > MAX_PRACTICAL_STEPS then
             confirmHuge(string.format(
                 "目标约 %d 位十进制数, 搜索步数下界约 %d 步(超过保护上限 %d 步), 继续可能耗时极长",
-                N.digits, lb, MAX_PRACTICAL_STEPS))
+                N.digits, lb, MAX_PRACTICAL_STEPS), "search")
         end
         error(string.format("目标数值过大(约 %d 位十进制数), 无法继续搜索", N.digits))
     end
@@ -1663,7 +1759,7 @@ local function shortestExpression(A, N, fText)
                 if lb > MAX_PRACTICAL_STEPS then
                     confirmHuge(string.format(
                         "目标搜索步数下界约 %d 步(超过保护上限 %d 步), 继续搜索可能耗时极长",
-                        lb, MAX_PRACTICAL_STEPS))
+                        lb, MAX_PRACTICAL_STEPS), "search")
                 end
             end
         end
