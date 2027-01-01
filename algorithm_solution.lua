@@ -1913,6 +1913,7 @@ local function shortestExpression(A, N, fText)
     local parent, parentOp = {}, {}
     local best, heap = {}, {}
     local stateCount = 0
+    local pops = 0
 
     if not N.neg and #N.den == 1 and N.den[1] == 1 then
         local v = trySmall(N.num)
@@ -2207,6 +2208,8 @@ local function shortestExpression(A, N, fText)
         return math.max(wDigits, wStates, wSave)
     end
 
+    local nextSave = adaptiveWait(0)
+
     -- 首次输出用标准三行格式, 之后每次带上时间戳与是否改进。
     local function report(isFinal, finalTag)
         local expr = render()
@@ -2216,7 +2219,8 @@ local function shortestExpression(A, N, fText)
                 io.write("Expression: ", expr, "\n")
                 reportedCost = bestCost
             elseif bestCost == math.huge then
-                io.write(string.format("[t=%ss] 搜索中...\n", stamp()))
+                io.write(string.format("[t=%ss] 搜索中... 状态 %d, 待扩展 %d, 已扩展 %d\n",
+                    stamp(), stateCount, #heap, pops))
             end
             if isFinal then
                 io.write(finalTag, tostring(bestCost), " 步\n")
@@ -2229,15 +2233,18 @@ local function shortestExpression(A, N, fText)
             end
             reportedCost = bestCost
         elseif bestCost < reportedCost then
-            io.write(string.format("[t=%ss] Minimum operations: %d (改进)\n", stamp(), bestCost))
+            io.write(string.format("[t=%ss] Minimum operations: %d (改进, 状态 %d, 待扩展 %d, 已扩展 %d)\n",
+                stamp(), bestCost, stateCount, #heap, pops))
             if expr ~= nil then
                 io.write("Expression: ", expr, "\n")
             end
             reportedCost = bestCost
         elseif bestCost == math.huge then
-            io.write(string.format("[t=%ss] 搜索中...\n", stamp()))
+            io.write(string.format("[t=%ss] 搜索中... 状态 %d, 待扩展 %d, 已扩展 %d\n",
+                stamp(), stateCount, #heap, pops))
         else
-            io.write(string.format("[t=%ss] 仍未改进: %d 步\n", stamp(), bestCost))
+            io.write(string.format("[t=%ss] 仍未改进: %d 步 (状态 %d, 待扩展 %d, 已扩展 %d)\n",
+                stamp(), bestCost, stateCount, #heap, pops))
         end
         io.flush()
         writeAnswer(bestCost, expr)
@@ -2246,8 +2253,6 @@ local function shortestExpression(A, N, fText)
     -- -----------------------------------------------------------------------
     -- 断点续传: 周期保存, 启动时自动恢复
     -- -----------------------------------------------------------------------
-
-    local pops = 0
 
     local function loadCheckpoint()
         local fh = io.open(CHECKPOINT_FILE, "rb")
@@ -2599,11 +2604,13 @@ local function shortestExpression(A, N, fText)
             local t = os.clock() - clock0
             if t >= nextReport then
                 report(false)
+                nextReport = (os.clock() - clock0) + 10.0
+            end
+            if t >= nextSave then
                 local saveStart = os.clock()
                 saveCheckpoint()
                 local saveTime = os.clock() - saveStart
-                local wait = adaptiveWait(saveTime)
-                nextReport = (os.clock() - clock0) + wait
+                nextSave = (os.clock() - clock0) + adaptiveWait(saveTime)
             end
         end
 
