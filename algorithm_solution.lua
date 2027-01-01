@@ -613,6 +613,42 @@ local function ratToString(a)
 end
 
 local MAX_POW_DIGITS = 1200000
+local HUGE_CONFIRMED = false
+
+local function confirmHuge(warning)
+    if HUGE_CONFIRMED then
+        return true
+    end
+    io.stderr:write("警告: ", warning, "\n")
+    io.stderr:write("输入 y 确认继续, 其他任意输入取消: ")
+    io.stderr:flush()
+    local line = io.read("*l")
+    if line ~= nil and line:lower():match("^%s*y") then
+        HUGE_CONFIRMED = true
+        return true
+    end
+    io.stdout:flush()
+    io.stderr:write("已取消.\n")
+    io.stderr:flush()
+    os.exit(0)
+end
+
+local function powLimbsBigExp(base, expLimbs)
+    local e = { table.unpack(expLimbs) }
+    local res = { 1 }
+    local cur = base
+    while #e > 0 do
+        local bit = e[1] % 2
+        if bit == 1 then
+            res = mulLimbs(res, cur)
+        end
+        e = divmodBigConst(e, 2, { 2 })
+        if #e > 0 then
+            cur = mulLimbs(cur, cur)
+        end
+    end
+    return res
+end
 
 local function limbsLog10(l)
     if #l == 0 then
@@ -633,11 +669,7 @@ local function ratPow(base, expRat)
     if #expRat.den ~= 1 or expRat.den[1] ~= 1 then
         error("指数必须是整数")
     end
-    local e = trySmall(expRat.num)
-    if e == nil then
-        error("指数过大")
-    end
-    if e == 0 then
+    if #expRat.num == 0 then
         if ratIsZero(base) then
             error("0 的 0 次幂无定义")
         end
@@ -652,20 +684,29 @@ local function ratPow(base, expRat)
     if expRat.neg then
         base = ratInverse(base)
     end
+    local isNegExp = expRat.neg
+    local expMagnitude = expRat.num
     if cmpLimbs(base.num, base.den) == 0 then
-        local neg = base.neg and (e % 2 == 1)
+        local odd = expMagnitude[1] % 2 == 1
+        local neg = base.neg and odd
         return { neg = neg, num = { 1 }, den = { 1 } }
     end
     local lnum = limbsLog10(base.num) or 0
     local lden = limbsLog10(base.den) or 0
     local baseLog = lnum > lden and lnum or lden
+    local e = trySmall(expMagnitude)
+    if e == nil then
+        confirmHuge("指数为超大整数, 幂结果位数不可估量, 继续可能耗尽内存/时间")
+        local num = powLimbsBigExp(base.num, expMagnitude)
+        local den = powLimbsBigExp(base.den, expMagnitude)
+        local neg = base.neg and (expMagnitude[1] % 2 == 1)
+        return normalizeRat(neg, num, den)
+    end
     local estDigits = e * baseLog
     if estDigits > MAX_POW_DIGITS then
-        error({
-            pow_too_large = true,
-            digits = math.floor(estDigits) + 1,
-            limit = MAX_POW_DIGITS,
-        })
+        confirmHuge(string.format(
+            "幂运算结果约 %d 位十进制数(超过保护上限 %d 位), 继续可能耗时很长/占用大量内存",
+            math.floor(estDigits) + 1, MAX_POW_DIGITS))
     end
     local num = powLimbs(base.num, e)
     local den = powLimbs(base.den, e)
@@ -1495,9 +1536,9 @@ local function shortestExpression(A, N, fText)
             lb = math.floor((logN - cmaxLog) / maxMLog)
         end
         if lb > MAX_PRACTICAL_STEPS then
-            error(string.format(
-                "表达式过长(至少约 %d 步): 目标约 %d 位十进制数, 超过可搜索上限 %d 步",
-                lb, N.digits, MAX_PRACTICAL_STEPS))
+            confirmHuge(string.format(
+                "目标约 %d 位十进制数, 搜索步数下界约 %d 步(超过保护上限 %d 步), 继续可能耗时极长",
+                N.digits, lb, MAX_PRACTICAL_STEPS))
         end
         error(string.format("目标数值过大(约 %d 位十进制数), 无法继续搜索", N.digits))
     end
@@ -1542,8 +1583,8 @@ local function shortestExpression(A, N, fText)
             if maxMLog >= 0.30102 and logN > cmaxLog then
                 local lb = math.floor((logN - cmaxLog) / maxMLog)
                 if lb > MAX_PRACTICAL_STEPS then
-                    error(string.format(
-                        "表达式过长(至少约 %d 步), 超过可搜索上限 %d 步",
+                    confirmHuge(string.format(
+                        "目标搜索步数下界约 %d 步(超过保护上限 %d 步), 继续搜索可能耗时极长",
                         lb, MAX_PRACTICAL_STEPS))
                 end
             end
