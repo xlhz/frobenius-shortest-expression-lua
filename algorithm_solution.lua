@@ -838,6 +838,195 @@ local function limbsLog10(l)
     return (n - 1) * 7 + math.log(v, 10)
 end
 
+local function limbDigitsCount(l)
+    if #l == 0 then
+        return 1
+    end
+    return (#l - 1) * 7 + #tostring(l[#l])
+end
+
+local function pow10Limbs(e)
+    local q, r = e // 7, e % 7
+    local l = {}
+    for i = 1, q do
+        l[i] = 0
+    end
+    l[q + 1] = 10 ^ r
+    return l
+end
+
+local function powCompareSmall(base, n, target)
+    local p = 1
+    for _ = 1, n do
+        if base > target // p then
+            return 1
+        end
+        p = p * base
+    end
+    if p == target then
+        return 0
+    end
+    return p < target and -1 or 1
+end
+
+local function nthRootSmall(a, n)
+    if n > 63 then
+        return nil
+    end
+    local g = math.floor(a ^ (1.0 / n))
+    if g < 1 then
+        g = 1
+    end
+    local c = powCompareSmall(g, n, a)
+    while c > 0 do
+        g = g - 1
+        c = powCompareSmall(g, n, a)
+    end
+    while true do
+        local nc = powCompareSmall(g + 1, n, a)
+        if nc <= 0 then
+            g = g + 1
+            c = nc
+        else
+            break
+        end
+    end
+    if c == 0 then
+        return g
+    end
+    return nil
+end
+
+local function smallExactRoot(cur, n)
+    if cur < 2 or n < 2 then
+        return nil
+    end
+    local r = math.floor(cur ^ (1.0 / n))
+    for cand = r - 1, r + 2 do
+        if cand >= 2 and powCompareSmall(cand, n, cur) == 0 then
+            return cand
+        end
+    end
+    return nil
+end
+
+local function comparePowLimbs(base, n, target)
+    local res = { 1 }
+    local cur = base
+    local e = n
+    while e > 0 do
+        if e % 2 == 1 then
+            res = mulLimbs(res, cur)
+            if cmpLimbs(res, target) > 0 then
+                return 1
+            end
+        end
+        e = e // 2
+        if e > 0 then
+            cur = mulLimbs(cur, cur)
+            if cmpLimbs(cur, target) > 0 then
+                return 1
+            end
+        end
+    end
+    return cmpLimbs(res, target)
+end
+
+local nthFilterMods = { 64, 63, 65, 11, 13, 17 }
+local nthFilterCache = {}
+
+local function nthPassFilter(a, n)
+    local cache = nthFilterCache[n]
+    if cache == nil then
+        cache = {}
+        for mi = 1, #nthFilterMods do
+            local m = nthFilterMods[mi]
+            local set = {}
+            for r = 0, m - 1 do
+                local v, b, e = 1, r % m, n
+                while e > 0 do
+                    if e % 2 == 1 then
+                        v = (v * b) % m
+                    end
+                    b = (b * b) % m
+                    e = e // 2
+                end
+                set[v] = true
+            end
+            cache[mi] = { m = m, set = set }
+        end
+        nthFilterCache[n] = cache
+    end
+    for mi = 1, #cache do
+        local it = cache[mi]
+        if not it.set[bigModSmall(a, it.m)] then
+            return false
+        end
+    end
+    return true
+end
+
+local function nthRootExact(a, n)
+    if #a == 0 then
+        return {}
+    end
+    if #a == 1 and a[1] == 1 then
+        return { 1 }
+    end
+    local sa = trySmall(a)
+    if sa ~= nil then
+        local r = nthRootSmall(sa, n)
+        if r == nil then
+            return nil
+        end
+        return limbsFromInt(r)
+    end
+    if n > 4 * limbDigitsCount(a) then
+        return nil
+    end
+    if not nthPassFilter(a, n) then
+        return nil
+    end
+    local logA = limbsLog10(a)
+    local logR = logA / n
+    local digitsR = math.floor(logR) + 1
+    if digitsR <= 14 then
+        local intPart = math.floor(logR)
+        local g = math.floor(10 ^ (logR - intPart) * 10 ^ intPart)
+        for delta = -4, 4 do
+            local cand = g + delta
+            if cand >= 2 and comparePowLimbs(limbsFromInt(cand), n, a) == 0 then
+                return limbsFromInt(cand)
+            end
+        end
+        return nil
+    end
+    local r = pow10Limbs(math.ceil(logR))
+    local rn1 = limbsFromInt(n - 1)
+    for _ = 1, 300 do
+        local q = divmodLimbs(a, powLimbs(r, n - 1))
+        local nr = addLimbs(mulLimbs(rn1, r), q)
+        local qn = divmodLimbs(nr, limbsFromInt(n))
+        if cmpLimbs(qn, r) >= 0 then
+            break
+        end
+        r = qn
+    end
+    if comparePowLimbs(r, n, a) == 0 then
+        return r
+    end
+    for adj = 1, 3 do
+        local cand = subLimbs(r, limbsFromInt(adj))
+        if #cand == 0 then
+            break
+        end
+        if comparePowLimbs(cand, n, a) == 0 then
+            return cand
+        end
+    end
+    return nil
+end
+
 local function ratPow(base, expRat)
     if #expRat.den ~= 1 or expRat.den[1] ~= 1 then
         error("指数必须是整数")
@@ -1291,8 +1480,13 @@ local function makeExpression(ops, tokens)
 
     for i = 1, #ops do
         local op = ops[i]
-        local prec = (op.symbol == "*" or op.symbol == "/") and 2 or 1
-        if prec == 2 and topPrec < 2 then
+        local prec = (op.symbol == "*" or op.symbol == "/") and 2
+            or (op.symbol == "^" and 3 or 1)
+        local needParen = prec > topPrec
+        if i > 1 and prec == 3 and topPrec == 3 then
+            needParen = true
+        end
+        if needParen then
             leftParens = leftParens + 1
             parts[#parts + 1] = ")"
         end
@@ -1436,6 +1630,22 @@ local function makeForwardTable(consts, cap)
                         queue[tail] = y
                     end
                 end
+                if x > 1 and a >= 2 and a <= 20 then
+                    local p = x
+                    local ok = true
+                    for _ = 2, a do
+                        if p > cap // x then
+                            ok = false
+                            break
+                        end
+                        p = p * x
+                    end
+                    if ok and distF[p] == nil then
+                        distF[p] = d
+                        tail = tail + 1
+                        queue[tail] = p
+                    end
+                end
             end
         end
     end
@@ -1475,6 +1685,14 @@ local function forwardPathFromTable(distF, consts, target, cap)
                 picked = { symbol = "/", cidx = cidx }
                 cur = cur * a
                 break
+            end
+            if a >= 2 and a <= 20 and cur >= 2 then
+                local r = smallExactRoot(cur, a)
+                if r ~= nil and distF[r] == d - 1 then
+                    picked = { symbol = "^", cidx = cidx }
+                    cur = r
+                    break
+                end
             end
         end
         if picked == nil then
@@ -2307,12 +2525,51 @@ local function shortestExpression(A, N, fText)
             M = cand
         end
     end
+    local expLimit = math.max(64, 4 * targetDigits)
+    local hasExpOp, expValMax, expHuge = false, nil, false
+    for i = 1, #A do
+        local e = A[i]
+        if e.isInteger and e.smallInt ~= nil
+            and e.smallInt > 1 and e.smallInt <= expLimit then
+            hasExpOp = true
+            if expValMax == nil or e.smallInt > expValMax then
+                expValMax = e.smallInt
+            end
+        end
+    end
     local oneVal = { neg = false, num = { 1 }, den = { 1 } }
     local useLogFormula = ratCmp(M, oneVal) > 0
     local logM = logAbs(M)
     local logCmax = logAbs(cmax)
     local logMminus1 = useLogFormula and logAbs(ratSub(M, oneVal)) or nil
     local EXACT_H_MAX = 1024
+    local logBound, logBoundMax = {}, 0
+    local LOG_SLACK = 1e-7
+    local function ensureLogBound(k)
+        while logBoundMax < k do
+            local i = logBoundMax + 1
+            local val
+            if i == 1 then
+                val = logCmax
+            else
+                local p = logBound[i - 1]
+                local t1 = p + logM
+                local t2 = math.max(p, logCmax) + 0.3010299956639812
+                local t3 = 0
+                if p > 0 then
+                    if expHuge then
+                        t3 = 1e300
+                    else
+                        local prod = p * expValMax
+                        t3 = prod > 1e300 and 1e300 or prod
+                    end
+                end
+                val = math.max(t1, t2, t3)
+            end
+            logBound[i] = val + LOG_SLACK
+            logBoundMax = i
+        end
+    end
     local bound = { [0] = { neg = false, num = {}, den = { 1 } } }
     local boundLog = {}
     local maxBound = 0
@@ -2336,6 +2593,32 @@ local function shortestExpression(A, N, fText)
             return 0
         end
         local lf = logAbs(f)
+        if hasExpOp then
+            local function leLog(k)
+                ensureLogBound(k)
+                return lf <= logBound[k] + 1e-9
+            end
+            local hi = 1
+            while not leLog(hi) do
+                if bestCost ~= math.huge and hi >= bestCost then
+                    return bestCost
+                end
+                hi = hi * 2
+            end
+            if hi == 1 then
+                return 1
+            end
+            local lo, right = 1, hi
+            while lo < right do
+                local mid = (lo + right) // 2
+                if leLog(mid) then
+                    right = mid
+                else
+                    lo = mid + 1
+                end
+            end
+            return lo
+        end
         if useLogFormula then
             local x = (lf - logCmax + logMminus1) / logM
             if x > EXACT_H_MAX then
@@ -2381,6 +2664,15 @@ local function shortestExpression(A, N, fText)
             end
         end
         return lo
+    end
+
+    local function growthCutLog(k)
+        if hasExpOp then
+            ensureLogBound(k)
+            return logBound[k]
+        end
+        ensureBound(k)
+        return boundLog[k]
     end
 
     local function relax(v, ng, fromKey, symbol, cidx)
@@ -2556,10 +2848,10 @@ local function shortestExpression(A, N, fText)
         end
 
         local version = nextLine()
-        if version ~= "v2" and version ~= "v3" then
-            return fail("版本不是 v2/v3")
+        if version ~= "v4" then
+            return fail("版本不是 v4(搜索规则已加入幂运算, 旧检查点失效)")
         end
-        local isV3 = version == "v3"
+        local isV3 = true
         local opLookup = {}
         for i = 1, #A do
             opLookup[A[i].text] = i
@@ -2768,7 +3060,7 @@ local function shortestExpression(A, N, fText)
             end
         end
 
-        w("v3\n")
+        w("v4\n")
         local head = { "A", tostring(#A) }
         for i = 1, #A do
             head[#head + 1] = A[i].text
@@ -2864,8 +3156,59 @@ local function shortestExpression(A, N, fText)
         local ck = ratKey(c)
         if not seenOps[ck] then
             seenOps[ck] = true
-            searchOps[#searchOps + 1] = { c = c, cidx = i, logc = logAbs(c) }
+            local canExp = c.isInteger and c.smallInt ~= nil
+                and c.smallInt > 1 and c.smallInt <= expLimit
+            local expVal, expHuge, expParity = nil, false, 0
+            if canExp then
+                expParity = c.num[1] % 2
+                expVal = c.smallInt
+            end
+            searchOps[#searchOps + 1] = {
+                c = c,
+                cidx = i,
+                logc = logAbs(c),
+                canExp = canExp,
+                expVal = expVal,
+                expHuge = expHuge,
+                expParity = expParity,
+            }
         end
+    end
+
+    local function rootConst(f, op)
+        if #f.num == 0 then
+            return nil
+        end
+        local absOne = #f.num == 1 and f.num[1] == 1
+            and #f.den == 1 and f.den[1] == 1
+        if op.expVal == nil then
+            if not absOne then
+                return nil
+            end
+            if not f.neg or op.expParity == 1 then
+                return f
+            end
+            return nil
+        end
+        local n = op.expVal
+        if f.neg and n % 2 == 0 then
+            return nil
+        end
+        if absOne then
+            return f
+        end
+        if n > 4 * math.max(limbDigitsCount(f.num), limbDigitsCount(f.den)) then
+            return nil
+        end
+        local rn = nthRootExact(f.num, n)
+        if rn == nil then
+            return nil
+        end
+        local rd = nthRootExact(f.den, n)
+        if rd == nil then
+            return nil
+        end
+        return { neg = f.neg, num = rn, den = rd }
     end
 
     local restored = loadCheckpoint()
@@ -2948,10 +3291,14 @@ local function shortestExpression(A, N, fText)
                 local budget = bestCost - ng
                 local logU = logAbs(u)
                 local cutLog = nil
-                if bestCost ~= math.huge and budget >= 2 and budget - 1 <= EXACT_H_MAX
-                    and logU ~= nil then
-                    ensureBound(budget - 1)
-                    cutLog = boundLog[budget - 1]
+                if bestCost ~= math.huge and budget >= 2 and logU ~= nil then
+                    if hasExpOp then
+                        if budget - 1 <= 1000000 then
+                            cutLog = growthCutLog(budget - 1)
+                        end
+                    elseif budget - 1 <= EXACT_H_MAX then
+                        cutLog = growthCutLog(budget - 1)
+                    end
                 end
                 local absU = nil
                 if #u.den == 1 and u.den[1] == 1 then
@@ -2992,6 +3339,22 @@ local function shortestExpression(A, N, fText)
                         if not (cutLog ~= nil and logU ~= nil
                             and logU + op.logc > cutLog + 1e-7) then
                             relax(mulConst(u, c), ng, uk, "/", i)
+                        end
+                    end
+                    if op.canExp and #u.num > 0 then
+                        local okRoot = true
+                        if cutLog ~= nil and logU ~= nil then
+                            local childLog = 0
+                            if op.expVal ~= nil then
+                                childLog = logU / op.expVal
+                            end
+                            if childLog > cutLog + 1e-7 then
+                                okRoot = false
+                            end
+                        end
+                        if okRoot then
+                            -- 逆向求幂根: 撤销正向 x^c
+                            relax(rootConst(u, op), ng, uk, "^", i)
                         end
                     end
                 end
