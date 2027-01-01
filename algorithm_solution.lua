@@ -230,6 +230,19 @@ local function mulLimbs(a, b)
     return trimLimbs(res)
 end
 
+local function limbsToMachine(l)
+    if #l == 0 then
+        return 0
+    end
+    if #l == 1 then
+        return l[1]
+    end
+    if #l == 2 then
+        return l[2] * BASE + l[1]
+    end
+    return nil
+end
+
 local function trySmall(l)
     local n = #l
     if n == 0 then
@@ -320,6 +333,17 @@ end
 local function divmodBigConst(l, a, aLimbs)
     if a == 1 then
         return l, 0
+    end
+    if a <= (MAXINT - (BASE - 1)) // BASE then
+        local q = {}
+        local rem = 0
+        for i = #l, 1, -1 do
+            local cur = rem * BASE + l[i]
+            local qd = cur // a
+            q[i] = qd
+            rem = cur - qd * a
+        end
+        return trimLimbs(q), rem
     end
     local q = {}
     local rem = 0
@@ -542,6 +566,17 @@ local function signedAddLimbs(negA, a, negB, b)
     return negB, subLimbs(b, a)
 end
 
+local function isOneLimbs(l)
+    return #l == 1 and l[1] == 1
+end
+
+local function gcdInt(a, b)
+    while b ~= 0 do
+        a, b = b, a % b
+    end
+    return a
+end
+
 local function normalizeRat(neg, num, den)
     trimLimbs(num)
     trimLimbs(den)
@@ -574,8 +609,12 @@ local function normalizeRat(neg, num, den)
 end
 
 local function ratKey(f)
-    local numKey = #f.num == 0 and "0" or table.concat(f.num, ",")
-    return (f.neg and "-" or "") .. numKey .. "/" .. table.concat(f.den, ",")
+    local num, den = f.num, f.den
+    if #num == 1 and #den == 1 then
+        return (f.neg and "-" or "") .. num[1] .. "/" .. den[1]
+    end
+    local numKey = #num == 0 and "0" or table.concat(num, ",")
+    return (f.neg and "-" or "") .. numKey .. "/" .. table.concat(den, ",")
 end
 
 local function ratIsZero(f)
@@ -1346,41 +1385,56 @@ local function parseFracKey(k)
 end
 
 local function makeForwardTable(consts, cap)
+    local avals = {}
+    local seenA = {}
+    for i = 1, #consts do
+        local a = consts[i].val
+        if a <= cap and not seenA[a] then
+            seenA[a] = true
+            avals[#avals + 1] = a
+        end
+    end
+    local na = #avals
     local distF = { [0] = 0 }
     local queue = { 0 }
-    local head = 1
-    while head <= #queue do
+    local head, tail = 1, 1
+    while head <= tail do
         local x = queue[head]
         head = head + 1
         local d = distF[x] + 1
-        for i = 1, #consts do
-            local a = consts[i].val
-            if a <= cap then
-                local y = x + a
-                if y <= cap and distF[y] == nil then
+        local lim = x > 0 and (cap // x) or 0
+        for i = 1, na do
+            local a = avals[i]
+            local y = x + a
+            if y <= cap and distF[y] == nil then
+                distF[y] = d
+                tail = tail + 1
+                queue[tail] = y
+            end
+            if x >= a then
+                y = x - a
+                if distF[y] == nil then
                     distF[y] = d
-                    queue[#queue + 1] = y
+                    tail = tail + 1
+                    queue[tail] = y
                 end
-                if x >= a then
-                    y = x - a
+            end
+            if x > 0 then
+                if a > 1 and x % a == 0 then
+                    y = x // a
                     if distF[y] == nil then
                         distF[y] = d
-                        queue[#queue + 1] = y
+                        tail = tail + 1
+                        queue[tail] = y
                     end
                 end
-            end
-            if a > 1 and x % a == 0 then
-                local y = x // a
-                if distF[y] == nil then
-                    distF[y] = d
-                    queue[#queue + 1] = y
-                end
-            end
-            if x > 0 and a <= cap // x then
-                local y = x * a
-                if distF[y] == nil then
-                    distF[y] = d
-                    queue[#queue + 1] = y
+                if a <= lim then
+                    y = x * a
+                    if distF[y] == nil then
+                        distF[y] = d
+                        tail = tail + 1
+                        queue[tail] = y
+                    end
                 end
             end
         end
@@ -1844,9 +1898,41 @@ local function shortestExpression(A, N, fText)
     end
 
     local function addConst(f, sign, c)
-        local fnd = mulLimbs(f.num, c.den)
-        local cnd = mulLimbs(c.num, f.den)
-        local den = mulLimbs(f.den, c.den)
+        if #c.den == 1 and c.den[1] == 1 then
+            if #f.den == 1 and f.den[1] == 1 and c.smallInt ~= nil
+                and c.smallInt <= 1000000000000000 then
+                local v = limbsToMachine(f.num)
+                if v ~= nil then
+                    if f.neg then
+                        v = -v
+                    end
+                    local rv = sign < 0 and (v - c.smallInt) or (v + c.smallInt)
+                    if rv == 0 then
+                        return { neg = false, num = {}, den = { 1 } }
+                    end
+                    return {
+                        neg = rv < 0,
+                        num = limbsFromInt(rv < 0 and -rv or rv),
+                        den = f.den,
+                    }
+                end
+            end
+            local cnd = mulLimbs(c.num, f.den)
+            local neg, num = signedAddLimbs(f.neg, f.num, sign < 0, cnd)
+            if #num == 0 then
+                return { neg = false, num = {}, den = { 1 } }
+            end
+            return { neg = neg, num = num, den = f.den }
+        end
+        local g = gcdLimbs(f.den, c.den)
+        local fd, cd = f.den, c.den
+        if not isOneLimbs(g) then
+            fd = divmodLimbs(fd, g)
+            cd = divmodLimbs(cd, g)
+        end
+        local fnd = mulLimbs(f.num, cd)
+        local cnd = mulLimbs(c.num, fd)
+        local den = mulLimbs(fd, c.den)
         local neg, num = signedAddLimbs(f.neg, fnd, sign < 0, cnd)
         return normalizeRat(neg, num, den)
     end
@@ -1855,8 +1941,56 @@ local function shortestExpression(A, N, fText)
         if #f.num == 0 then
             return f
         end
-        return normalizeRat(f.neg ~= c.neg,
-            mulLimbs(f.num, c.num), mulLimbs(f.den, c.den))
+        local neg = f.neg ~= c.neg
+        if #c.den == 1 and c.den[1] == 1 then
+            if c.smallInt ~= nil then
+                if c.smallInt == 1 then
+                    return f
+                end
+                if #f.den == 1 and f.den[1] == 1 then
+                    local v = limbsToMachine(f.num)
+                    if v ~= nil and v <= MAXINT // c.smallInt then
+                        local rv = v * c.smallInt
+                        return {
+                            neg = neg,
+                            num = limbsFromInt(rv),
+                            den = f.den,
+                        }
+                    end
+                end
+                local g = gcdInt(c.smallInt, bigModSmall(f.den, c.smallInt))
+                if g == 1 then
+                    return { neg = neg, num = mulLimbs(f.num, c.num), den = f.den }
+                end
+                local qden = divmodBigConst(f.den, g, limbsFromInt(g))
+                return {
+                    neg = neg,
+                    num = mulLimbs(f.num, limbsFromInt(c.smallInt // g)),
+                    den = qden,
+                }
+            end
+            local g = gcdLimbs(f.den, c.num)
+            if isOneLimbs(g) then
+                return { neg = neg, num = mulLimbs(f.num, c.num), den = f.den }
+            end
+            return {
+                neg = neg,
+                num = mulLimbs(f.num, divmodLimbs(c.num, g)),
+                den = divmodLimbs(f.den, g),
+            }
+        end
+        local g1 = gcdLimbs(f.num, c.den)
+        local g2 = gcdLimbs(f.den, c.num)
+        local a, b, cn, cd = f.num, f.den, c.num, c.den
+        if not isOneLimbs(g1) then
+            a = divmodLimbs(a, g1)
+            cd = divmodLimbs(cd, g1)
+        end
+        if not isOneLimbs(g2) then
+            b = divmodLimbs(b, g2)
+            cn = divmodLimbs(cn, g2)
+        end
+        return { neg = neg, num = mulLimbs(a, cn), den = mulLimbs(b, cd) }
     end
 
     local integerMode = true
@@ -1876,30 +2010,85 @@ local function shortestExpression(A, N, fText)
         if #f.num == 0 then
             return f
         end
+        local neg = f.neg ~= c.neg
         if not allowFrac then
-            if #f.den ~= 1 or f.den[1] ~= 1 then
+            if #f.den ~= 1 or f.den[1] ~= 1
+                or #c.den ~= 1 or c.den[1] ~= 1 then
                 return nil
             end
-            local q, rem
+            if c.smallInt ~= nil then
+                local v = limbsToMachine(f.num)
+                if v ~= nil then
+                    if v % c.smallInt ~= 0 then
+                        return nil
+                    end
+                    return { neg = neg, num = limbsFromInt(v // c.smallInt), den = { 1 } }
+                end
+            end
+            local q
             if c.smallInt ~= nil then
                 local ql, remInt = divmodBigConst(f.num, c.smallInt, c.num)
                 if remInt ~= 0 then
                     return nil
                 end
-                q, rem = ql, {}
+                q = ql
             else
+                local rem
                 q, rem = divmodLimbs(f.num, c.num)
                 if #rem ~= 0 then
                     return nil
                 end
             end
-            return normalizeRat(f.neg, q, { 1 })
+            return { neg = neg, num = q, den = { 1 } }
         end
         if ratIsZero(c) then
             return nil
         end
-        return normalizeRat(f.neg ~= c.neg,
-            mulLimbs(f.num, c.den), mulLimbs(f.den, c.num))
+        if #c.den == 1 and c.den[1] == 1 then
+            local fdenOne = #f.den == 1 and f.den[1] == 1
+            if c.smallInt ~= nil then
+                local g = gcdInt(c.smallInt, bigModSmall(f.num, c.smallInt))
+                if g == 1 then
+                    return {
+                        neg = neg,
+                        num = f.num,
+                        den = fdenOne and c.num or mulLimbs(f.den, c.num),
+                    }
+                end
+                return {
+                    neg = neg,
+                    num = divmodBigConst(f.num, g, limbsFromInt(g)),
+                    den = fdenOne and limbsFromInt(c.smallInt // g)
+                        or mulLimbs(f.den, limbsFromInt(c.smallInt // g)),
+                }
+            end
+            local gg = gcdLimbs(f.num, c.num)
+            if isOneLimbs(gg) then
+                return {
+                    neg = neg,
+                    num = f.num,
+                    den = fdenOne and c.num or mulLimbs(f.den, c.num),
+                }
+            end
+            local cdiv = divmodLimbs(c.num, gg)
+            return {
+                neg = neg,
+                num = divmodLimbs(f.num, gg),
+                den = fdenOne and cdiv or mulLimbs(f.den, cdiv),
+            }
+        end
+        local g1 = gcdLimbs(f.num, c.num)
+        local g2 = gcdLimbs(f.den, c.den)
+        local a, b, cn, cd = f.num, f.den, c.num, c.den
+        if not isOneLimbs(g1) then
+            a = divmodLimbs(a, g1)
+            cn = divmodLimbs(cn, g1)
+        end
+        if not isOneLimbs(g2) then
+            b = divmodLimbs(b, g2)
+            cd = divmodLimbs(cd, g2)
+        end
+        return { neg = neg, num = mulLimbs(a, cd), den = mulLimbs(b, cn) }
     end
 
     -- -----------------------------------------------------------------------
@@ -1911,9 +2100,55 @@ local function shortestExpression(A, N, fText)
     local bestOps = nil
     local meetKey, meetValue, meetG = nil, nil, nil
     local parent, parentOp = {}, {}
-    local best, heap = {}, {}
+    local best = {}
+    local buckets = {}
+    local bucketMin = nil
+    local heapCount = 0
     local stateCount = 0
     local pops = 0
+    local seqCounter = 0
+
+    local function queuePush(item)
+        local f = item.f
+        local b = buckets[f]
+        if b == nil then
+            b = {}
+            buckets[f] = b
+        end
+        b[#b + 1] = item
+        heapCount = heapCount + 1
+        if bucketMin == nil or f < bucketMin then
+            bucketMin = f
+        end
+    end
+
+    local function queuePop()
+        if heapCount == 0 then
+            return nil
+        end
+        local m = bucketMin
+        local b = buckets[m]
+        while b == nil do
+            buckets[m] = nil
+            m = m + 1
+            b = buckets[m]
+        end
+        local n = #b
+        local item = b[n]
+        b[n] = nil
+        heapCount = heapCount - 1
+        if n == 1 then
+            buckets[m] = nil
+        end
+        bucketMin = m
+        return item
+    end
+
+    local function queueClear()
+        buckets = {}
+        bucketMin = nil
+        heapCount = 0
+    end
 
     if not N.neg and #N.den == 1 and N.den[1] == 1 then
         local v = trySmall(N.num)
@@ -2015,15 +2250,11 @@ local function shortestExpression(A, N, fText)
     end
     end
 
-    local function asSmallInt(f)
-        if f.neg or #f.den ~= 1 or f.den[1] ~= 1 then
-            return nil
-        end
-        return trySmall(f.num)
-    end
-
     local function consider(f, g)
-        local v = asSmallInt(f)
+        if #f.den ~= 1 or f.den[1] ~= 1 then
+            return
+        end
+        local v = trySmall(f.num)
         if v == nil then
             return
         end
@@ -2059,6 +2290,7 @@ local function shortestExpression(A, N, fText)
         end
     end
     local bound = { [0] = { neg = false, num = {}, den = { 1 } } }
+    local boundLog = {}
     local maxBound = 0
     local function ensureBound(k)
         while maxBound < k do
@@ -2066,7 +2298,9 @@ local function shortestExpression(A, N, fText)
             local prev = bound[maxBound - 1]
             local byMul = ratMul(prev, M)
             local byAdd = ratAdd(prev, cmax)
-            bound[maxBound] = ratCmp(byMul, byAdd) >= 0 and byMul or byAdd
+            local b = ratCmp(byMul, byAdd) >= 0 and byMul or byAdd
+            bound[maxBound] = b
+            boundLog[maxBound] = logAbs(b)
         end
     end
     local function boundGE(f, k)
@@ -2077,9 +2311,20 @@ local function shortestExpression(A, N, fText)
         if #f.num == 0 then
             return 0
         end
-        local hi = 1
+        local lf = logAbs(f)
         ensureBound(1)
-        while not boundGE(f, hi) do
+        local function le(k)
+            local diff = lf - boundLog[k]
+            if diff < -1e-7 then
+                return true
+            end
+            if diff > 1e-7 then
+                return false
+            end
+            return boundGE(f, k)
+        end
+        local hi = 1
+        while not le(hi) do
             if bestCost ~= math.huge and hi >= bestCost then
                 return bestCost
             end
@@ -2092,7 +2337,7 @@ local function shortestExpression(A, N, fText)
         local lo, right = 1, hi
         while lo < right do
             local mid = (lo + right) // 2
-            if boundGE(f, mid) then
+            if le(mid) then
                 right = mid
             else
                 lo = mid + 1
@@ -2101,28 +2346,18 @@ local function shortestExpression(A, N, fText)
         return lo
     end
 
-    local function less(x, y)
-        if x.f ~= y.f then
-            return x.f < y.f
-        end
-        if x.g ~= y.g then
-            return x.g > y.g
-        end
-        return x.k < y.k
-    end
-
     local function relax(v, ng, fromKey, symbol, cidx)
         if v == nil or ng >= bestCost then
             return
         end
 
+        local h = heuristic(v)
+        if ng + h >= bestCost then
+            return
+        end
         local k = fracKey(v)
         local old = best[k]
         if old ~= nil and ng >= old then
-            return
-        end
-        local h = heuristic(v)
-        if ng + h >= bestCost then
             return
         end
         if old == nil then
@@ -2131,7 +2366,8 @@ local function shortestExpression(A, N, fText)
         best[k] = ng
         parent[k] = fromKey
         parentOp[k] = { symbol = symbol, cidx = cidx }
-        heapPush(heap, { x = v, k = k, g = ng, f = ng + h }, less)
+        seqCounter = seqCounter + 1
+        queuePush({ x = v, k = k, g = ng, f = ng + h, seq = seqCounter })
     end
 
     -- -----------------------------------------------------------------------
@@ -2143,8 +2379,17 @@ local function shortestExpression(A, N, fText)
             local fwd = forwardPathFromTable(distF, forwardConsts, meetValue, cap)
             if fwd ~= nil and #fwd == distF[meetValue] then
                 local ops = {}
+                local negMeet = meetKey:sub(1, 1) == "-"
                 for i = 1, #fwd do
-                    ops[#ops + 1] = fwd[i]
+                    local op = fwd[i]
+                    if negMeet and (op.symbol == "+" or op.symbol == "-") then
+                        ops[#ops + 1] = {
+                            symbol = op.symbol == "+" and "-" or "+",
+                            cidx = op.cidx,
+                        }
+                    else
+                        ops[#ops + 1] = op
+                    end
                 end
                 local state = meetKey
                 local guard = 0
@@ -2220,7 +2465,7 @@ local function shortestExpression(A, N, fText)
                 reportedCost = bestCost
             elseif bestCost == math.huge then
                 io.write(string.format("[t=%ss] 搜索中... 状态 %d, 待扩展 %d, 已扩展 %d\n",
-                    stamp(), stateCount, #heap, pops))
+                    stamp(), stateCount, heapCount, pops))
             end
             if isFinal then
                 io.write(finalTag, tostring(bestCost), " 步\n")
@@ -2234,17 +2479,17 @@ local function shortestExpression(A, N, fText)
             reportedCost = bestCost
         elseif bestCost < reportedCost then
             io.write(string.format("[t=%ss] Minimum operations: %d (改进, 状态 %d, 待扩展 %d, 已扩展 %d)\n",
-                stamp(), bestCost, stateCount, #heap, pops))
+                stamp(), bestCost, stateCount, heapCount, pops))
             if expr ~= nil then
                 io.write("Expression: ", expr, "\n")
             end
             reportedCost = bestCost
         elseif bestCost == math.huge then
             io.write(string.format("[t=%ss] 搜索中... 状态 %d, 待扩展 %d, 已扩展 %d\n",
-                stamp(), stateCount, #heap, pops))
+                stamp(), stateCount, heapCount, pops))
         else
             io.write(string.format("[t=%ss] 仍未改进: %d 步 (状态 %d, 待扩展 %d, 已扩展 %d)\n",
-                stamp(), bestCost, stateCount, #heap, pops))
+                stamp(), bestCost, stateCount, heapCount, pops))
         end
         io.flush()
         writeAnswer(bestCost, expr)
@@ -2438,7 +2683,7 @@ local function shortestExpression(A, N, fText)
                 bestCost = oldCost
                 return fail("堆行格式错误")
             end
-            rheap[i] = { k = k, g = g, f = fv }
+            rheap[i] = { k = k, g = g, f = fv, seq = i }
             if os.clock() >= nextMsg then
                 io.stderr:write(string.format("  堆 %d / %d\n", i, hcount))
                 io.stderr:flush()
@@ -2451,10 +2696,14 @@ local function shortestExpression(A, N, fText)
         best = rbest
         parent = rparent
         parentOp = rparentOp
-        heap = rheap
+        queueClear()
+        for i = 1, #rheap do
+            queuePush(rheap[i])
+        end
         stateCount = bcount
         allowFrac = savedFrac
         pops = savedPops
+        seqCounter = hcount
         meetKey = savedMeetKey
         meetValue = savedMeetValue
         meetG = savedMeetG
@@ -2522,13 +2771,18 @@ local function shortestExpression(A, N, fText)
                 op ~= nil and op.symbol or "", "\t",
                 op ~= nil and tostring(op.cidx) or "", "\n")
         end
-        w("heap\t", tostring(#heap), "\n")
-        for i = 1, #heap do
+        w("heap\t", tostring(heapCount), "\n")
+        for _, b in pairs(buckets) do
+            for j = 1, #b do
+                if werr ~= nil then
+                    break
+                end
+                local item = b[j]
+                w(item.k, "\t", tostring(item.g), "\t", tostring(item.f), "\n")
+            end
             if werr ~= nil then
                 break
             end
-            local item = heap[i]
-            w(item.k, "\t", tostring(item.g), "\t", tostring(item.f), "\n")
         end
         local closed, closeErr = fh:close()
         if werr ~= nil or not closed then
@@ -2566,17 +2820,30 @@ local function shortestExpression(A, N, fText)
     -- 反向 A*: 允许分数与负数中间值
     -- -----------------------------------------------------------------------
 
+    local seenOps = {}
+    local searchOps = {}
+    for i = 1, #A do
+        local c = A[i]
+        local ck = ratKey(c)
+        if not seenOps[ck] then
+            seenOps[ck] = true
+            searchOps[#searchOps + 1] = { c = c, cidx = i, logc = logAbs(c) }
+        end
+    end
+
     local restored = loadCheckpoint()
     local startH = heuristic(start)
     if not restored and nKey ~= nil and startH < bestCost then
         best[nKey] = 0
         stateCount = stateCount + 1
-        heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
+        seqCounter = seqCounter + 1
+        seqCounter = seqCounter + 1
+        queuePush({ x = start, k = nKey, g = 0, f = startH, seq = seqCounter })
     end
     writeAnswer(bestCost, render())
 
-    while #heap > 0 do
-        local item = heapPop(heap, less)
+    while heapCount > 0 do
+        local item = queuePop()
         if item.f >= bestCost then
             break
         end
@@ -2590,14 +2857,15 @@ local function shortestExpression(A, N, fText)
             end
             meetKey, meetValue, meetG = nil, nil, nil
             allowFrac = true
-            if #heap == 0 then
+            if heapCount == 0 then
                 best = {}
                 parent = {}
                 parentOp = {}
-                heap = {}
+                queueClear()
                 best[nKey] = 0
                 stateCount = 1
-                heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
+                seqCounter = seqCounter + 1
+                queuePush({ x = start, k = nKey, g = 0, f = startH, seq = seqCounter })
             end
         end
         if pops % 16 == 0 then
@@ -2624,16 +2892,54 @@ local function shortestExpression(A, N, fText)
 
             local ng = g + 1
             if ng < bestCost then
-                for i = 1, #A do
-                    local c = A[i]
-                    -- 逆向 u -> u-c: 撤销正向 +c
-                    relax(addConst(u, -1, c), ng, uk, "+", i)
-                    -- 逆向 u -> u+c: 撤销正向 -c
-                    relax(addConst(u, 1, c), ng, uk, "-", i)
-                    -- 逆向 u -> u/c: 撤销正向 *c
-                    relax(divConst(u, c), ng, uk, "*", i)
-                    -- 逆向 u -> u*c: 撤销正向 /c
-                    relax(mulConst(u, c), ng, uk, "/", i)
+                local budget = bestCost - ng
+                local logU = logAbs(u)
+                local cutLog = nil
+                if bestCost ~= math.huge and budget >= 2 and logU ~= nil then
+                    ensureBound(budget - 1)
+                    cutLog = boundLog[budget - 1]
+                end
+                local absU = nil
+                if #u.den == 1 and u.den[1] == 1 then
+                    absU = limbsToMachine(u.num)
+                end
+                for oi = 1, #searchOps do
+                    local op = searchOps[oi]
+                    local c = op.c
+                    local i = op.cidx
+                    local skipAdd = false
+                    if cutLog ~= nil and logU ~= nil then
+                        if absU ~= nil and c.smallInt ~= nil then
+                            local diff = absU - c.smallInt
+                            if diff < 0 then
+                                diff = -diff
+                            end
+                            if diff > 0 and math.log(diff, 10) > cutLog + 1e-7 then
+                                skipAdd = true
+                            end
+                        elseif (logU - op.logc >= 2.0)
+                            and (logU - 0.02 > cutLog + 1e-7) then
+                            skipAdd = true
+                        end
+                    end
+                    if not skipAdd then
+                        -- 逆向 u -> u-c: 撤销正向 +c
+                        relax(addConst(u, -1, c), ng, uk, "+", i)
+                        -- 逆向 u -> u+c: 撤销正向 -c
+                        relax(addConst(u, 1, c), ng, uk, "-", i)
+                    end
+                    if not c.isOne then
+                        -- 逆向 u -> u/c: 撤销正向 *c
+                        if not (cutLog ~= nil and logU ~= nil
+                            and logU - op.logc > cutLog + 1e-7) then
+                            relax(divConst(u, c), ng, uk, "*", i)
+                        end
+                        -- 逆向 u -> u*c: 撤销正向 /c
+                        if not (cutLog ~= nil and logU ~= nil
+                            and logU + op.logc > cutLog + 1e-7) then
+                            relax(mulConst(u, c), ng, uk, "/", i)
+                        end
+                    end
                 end
             end
         end
