@@ -36,6 +36,34 @@ local MAXINT = math.maxinteger
 -- ---------------------------------------------------------------------------
 
 local BASE = 10000000
+local PROGRESS_ON = false
+local PROGRESS_START = 0
+local PROGRESS_LAST = 0
+local PROGRESS_CALLS = 0
+
+local function progressBegin()
+    PROGRESS_ON = true
+    PROGRESS_START = os.clock()
+    PROGRESS_LAST = PROGRESS_START
+    PROGRESS_CALLS = 0
+end
+
+local function progressEnd()
+    PROGRESS_ON = false
+end
+
+local function progressTick(msg)
+    if not PROGRESS_ON then
+        return
+    end
+    local now = os.clock()
+    if now - PROGRESS_LAST >= 2.0 then
+        PROGRESS_LAST = now
+        io.stderr:write(string.format("[%6.1fs] %s\n", now - PROGRESS_START, msg))
+        io.stderr:flush()
+    end
+end
+
 local MAX_LIMBS = {}
 
 do
@@ -117,6 +145,9 @@ end
 local function mulLimbsSchoolbook(a, b)
     local res = {}
     for i = 1, #a do
+        if PROGRESS_ON and (i % 8192 == 0) then
+            progressTick("大整数乘法进行中")
+        end
         local ai = a[i]
         local carry = 0
         for j = 1, #b do
@@ -142,6 +173,12 @@ local function mulLimbs(a, b)
     local na, nb = #a, #b
     if na == 0 or nb == 0 then
         return {}
+    end
+    if PROGRESS_ON then
+        PROGRESS_CALLS = PROGRESS_CALLS + 1
+        if PROGRESS_CALLS % 4096 == 0 then
+            progressTick(string.format("大整数乘法进行中(长度 %d×%d)", na, nb))
+        end
     end
     if na < KARATSUBA_THRESHOLD or nb < KARATSUBA_THRESHOLD
         or na > nb * 2 or nb > na * 2 then
@@ -451,13 +488,28 @@ local function powLimbs(base, exp)
     local res = { 1 }
     local cur = base
     local e = exp
+    local totalBits, step = 0, 0
+    if PROGRESS_ON then
+        local t = exp
+        while t > 0 do
+            totalBits = totalBits + 1
+            t = t // 2
+        end
+    end
     while e > 0 do
+        step = step + 1
         if e % 2 == 1 then
             res = mulLimbs(res, cur)
         end
         e = e // 2
         if e > 0 then
             cur = mulLimbs(cur, cur)
+        end
+        if PROGRESS_ON then
+            io.stderr:write(string.format(
+                "[%6.1fs] 幂计算 %d/%d 步完成, 当前结果约 %d 组 limbs\n",
+                os.clock() - PROGRESS_START, step, totalBits, #res))
+            io.stderr:flush()
         end
     end
     return res
@@ -637,7 +689,9 @@ local function powLimbsBigExp(base, expLimbs)
     local e = { table.unpack(expLimbs) }
     local res = { 1 }
     local cur = base
+    local step = 0
     while #e > 0 do
+        step = step + 1
         local bit = e[1] % 2
         if bit == 1 then
             res = mulLimbs(res, cur)
@@ -645,6 +699,12 @@ local function powLimbsBigExp(base, expLimbs)
         e = divmodBigConst(e, 2, { 2 })
         if #e > 0 then
             cur = mulLimbs(cur, cur)
+        end
+        if PROGRESS_ON and (step <= 16 or step % 64 == 0) then
+            io.stderr:write(string.format(
+                "[%6.1fs] 幂计算第 %d 位完成, 当前结果约 %d 组 limbs\n",
+                os.clock() - PROGRESS_START, step, #res))
+            io.stderr:flush()
         end
     end
     return res
@@ -697,19 +757,37 @@ local function ratPow(base, expRat)
     local e = trySmall(expMagnitude)
     if e == nil then
         confirmHuge("指数为超大整数, 幂结果位数不可估量, 继续可能耗尽内存/时间")
+        progressBegin()
+        io.stderr:write("开始计算超大指数幂(每 2 秒心跳, 每 64 位报告一次进度)...\n")
+        io.stderr:flush()
         local num = powLimbsBigExp(base.num, expMagnitude)
-        local den = powLimbsBigExp(base.den, expMagnitude)
+        local den = (#base.den == 1 and base.den[1] == 1)
+            and { 1 } or powLimbsBigExp(base.den, expMagnitude)
+        progressEnd()
+        io.stderr:write(string.format("幂计算完成, 总耗时 %.1fs\n", os.clock() - PROGRESS_START))
+        io.stderr:flush()
         local neg = base.neg and (expMagnitude[1] % 2 == 1)
         return normalizeRat(neg, num, den)
     end
     local estDigits = e * baseLog
-    if estDigits > MAX_POW_DIGITS then
+    local isBig = estDigits > MAX_POW_DIGITS
+    if isBig then
         confirmHuge(string.format(
             "幂运算结果约 %d 位十进制数(超过保护上限 %d 位), 继续可能耗时很长/占用大量内存",
             math.floor(estDigits) + 1, MAX_POW_DIGITS))
+        progressBegin()
+        io.stderr:write(string.format(
+            "开始计算幂: 预计结果约 %d 位, 指数二进制约 %d 步(每 2 秒心跳)...\n",
+            math.floor(estDigits) + 1, math.floor(math.log(e, 2)) + 1))
+        io.stderr:flush()
     end
     local num = powLimbs(base.num, e)
-    local den = powLimbs(base.den, e)
+    local den = (#base.den == 1 and base.den[1] == 1) and { 1 } or powLimbs(base.den, e)
+    if isBig then
+        progressEnd()
+        io.stderr:write(string.format("幂计算完成, 总耗时 %.1fs\n", os.clock() - PROGRESS_START))
+        io.stderr:flush()
+    end
     local neg = base.neg and (e % 2 == 1)
     return normalizeRat(neg, num, den)
 end
