@@ -114,10 +114,7 @@ local function subLimbs(a, b)
     return trimLimbs(res)
 end
 
-local function mulLimbs(a, b)
-    if #a == 0 or #b == 0 then
-        return {}
-    end
+local function mulLimbsSchoolbook(a, b)
     local res = {}
     for i = 1, #a do
         local ai = a[i]
@@ -136,6 +133,63 @@ local function mulLimbs(a, b)
             idx = idx + 1
         end
     end
+    return trimLimbs(res)
+end
+
+local KARATSUBA_THRESHOLD = 32
+
+local function mulLimbs(a, b)
+    local na, nb = #a, #b
+    if na == 0 or nb == 0 then
+        return {}
+    end
+    if na < KARATSUBA_THRESHOLD or nb < KARATSUBA_THRESHOLD
+        or na > nb * 2 or nb > na * 2 then
+        return mulLimbsSchoolbook(a, b)
+    end
+    local m = (na >= nb and na or nb) // 2
+    local a0, a1, b0, b1
+    if na <= m then
+        a0, a1 = a, {}
+    else
+        a0 = table.move(a, 1, m, 1, {})
+        a1 = table.move(a, m + 1, na, 1, {})
+    end
+    if nb <= m then
+        b0, b1 = b, {}
+    else
+        b0 = table.move(b, 1, m, 1, {})
+        b1 = table.move(b, m + 1, nb, 1, {})
+    end
+    local z0 = mulLimbs(a0, b0)
+    local z2 = mulLimbs(a1, b1)
+    local s1 = addLimbs(a0, a1)
+    local s2 = addLimbs(b0, b1)
+    local z1 = mulLimbs(s1, s2)
+    z1 = subLimbs(z1, z0)
+    z1 = subLimbs(z1, z2)
+
+    local res = {}
+    local function addShift(arr, shift)
+        local i = 1
+        local n = #arr
+        local carry = 0
+        while i <= n or carry > 0 do
+            local idx = shift + i
+            local sum = (res[idx] or 0) + (arr[i] or 0) + carry
+            if sum >= BASE then
+                res[idx] = sum - BASE
+                carry = 1
+            else
+                res[idx] = sum
+                carry = 0
+            end
+            i = i + 1
+        end
+    end
+    addShift(z0, 0)
+    addShift(z1, m)
+    addShift(z2, 2 * m)
     return trimLimbs(res)
 end
 
@@ -558,14 +612,29 @@ local function ratToString(a)
     return num .. "/" .. den
 end
 
-local POW_EXP_LIMIT = 1000000
+local MAX_POW_DIGITS = 1200000
+
+local function limbsLog10(l)
+    if #l == 0 then
+        return nil
+    end
+    local n = #l
+    local v = l[n]
+    if n >= 2 then
+        v = v + l[n - 1] / BASE
+    end
+    if n >= 3 then
+        v = v + l[n - 2] / (BASE * BASE)
+    end
+    return (n - 1) * 7 + math.log(v, 10)
+end
 
 local function ratPow(base, expRat)
     if #expRat.den ~= 1 or expRat.den[1] ~= 1 then
         error("指数必须是整数")
     end
     local e = trySmall(expRat.num)
-    if e == nil or e > POW_EXP_LIMIT then
+    if e == nil then
         error("指数过大")
     end
     if e == 0 then
@@ -574,11 +643,29 @@ local function ratPow(base, expRat)
         end
         return { neg = false, num = { 1 }, den = { 1 } }
     end
-    if expRat.neg then
-        if ratIsZero(base) then
+    if ratIsZero(base) then
+        if expRat.neg then
             error("0 不能取负指数")
         end
+        return { neg = false, num = {}, den = { 1 } }
+    end
+    if expRat.neg then
         base = ratInverse(base)
+    end
+    if cmpLimbs(base.num, base.den) == 0 then
+        local neg = base.neg and (e % 2 == 1)
+        return { neg = neg, num = { 1 }, den = { 1 } }
+    end
+    local lnum = limbsLog10(base.num) or 0
+    local lden = limbsLog10(base.den) or 0
+    local baseLog = lnum > lden and lnum or lden
+    local estDigits = e * baseLog
+    if estDigits > MAX_POW_DIGITS then
+        error({
+            pow_too_large = true,
+            digits = math.floor(estDigits) + 1,
+            limit = MAX_POW_DIGITS,
+        })
     end
     local num = powLimbs(base.num, e)
     local den = powLimbs(base.den, e)
@@ -1380,6 +1467,41 @@ local function shortestExpression(A, N, fText)
 
     os.remove(ANSWER_FILE)
 
+    local function logAbs(f)
+        local ln = limbsLog10(f.num)
+        if ln == nil then
+            return nil
+        end
+        local ld = limbsLog10(f.den) or 0
+        return ln - ld
+    end
+    local MAX_PRACTICAL_STEPS = 20000
+
+    if N.lazyHuge then
+        local logN = N.digits - 1
+        local cmaxLog, maxMLog = 0, 0
+        for i = 1, #A do
+            local lg = logAbs(A[i]) or 0
+            if lg > cmaxLog then
+                cmaxLog = lg
+            end
+            local ml = math.abs(lg)
+            if ml > maxMLog then
+                maxMLog = ml
+            end
+        end
+        local lb = 0
+        if maxMLog >= 0.30102 and logN > cmaxLog then
+            lb = math.floor((logN - cmaxLog) / maxMLog)
+        end
+        if lb > MAX_PRACTICAL_STEPS then
+            error(string.format(
+                "表达式过长(至少约 %d 步): 目标约 %d 位十进制数, 超过可搜索上限 %d 步",
+                lb, N.digits, MAX_PRACTICAL_STEPS))
+        end
+        error(string.format("目标数值过大(约 %d 位十进制数), 无法继续搜索", N.digits))
+    end
+
     if ratIsZero(N) then
         emit(0, "0")
         return
@@ -1401,6 +1523,31 @@ local function shortestExpression(A, N, fText)
     if equalIdx ~= nil then
         emit(1, "(0+" .. tokens[equalIdx] .. ")")
         return
+    end
+
+    do
+        local logN = logAbs(N)
+        if logN ~= nil and logN > 0 then
+            local cmaxLog, maxMLog = 0, 0
+            for i = 1, #A do
+                local lg = logAbs(A[i]) or 0
+                if lg > cmaxLog then
+                    cmaxLog = lg
+                end
+                local ml = math.abs(lg)
+                if ml > maxMLog then
+                    maxMLog = ml
+                end
+            end
+            if maxMLog >= 0.30102 and logN > cmaxLog then
+                local lb = math.floor((logN - cmaxLog) / maxMLog)
+                if lb > MAX_PRACTICAL_STEPS then
+                    error(string.format(
+                        "表达式过长(至少约 %d 步), 超过可搜索上限 %d 步",
+                        lb, MAX_PRACTICAL_STEPS))
+                end
+            end
+        end
     end
 
     if #A == 1 and A[1].isOne then
@@ -1577,6 +1724,7 @@ local function shortestExpression(A, N, fText)
     end
 
     -- 从目标用乘法/除法缩放搜索, 尝试落入前向表的小整数, 得到初始上界。
+    if #start.num + #start.den <= 20000 then
     do
         local inverted = { ["+"] = "-", ["-"] = "+", ["*"] = "/", ["/"] = "*" }
         local visited = { [nKey] = true }
@@ -1648,6 +1796,7 @@ local function shortestExpression(A, N, fText)
                 end
             end
         end
+    end
     end
 
     local function asSmallInt(f)
@@ -2322,12 +2471,29 @@ local function parseInput()
             m, m + 2, #tokensIn))
     end
 
+    local evalCache = {}
+    local function getVal(tok)
+        local cached = evalCache[tok]
+        if cached ~= nil then
+            return true, cached
+        end
+        local ok, val = pcall(evalExpression, tok)
+        if ok then
+            evalCache[tok] = val
+        end
+        return ok, val
+    end
+
     local raw = {}
     for i = 1, m do
         local tok = tokensIn[1 + i]
         local isExpr = not tok:match("^%d+$")
-        local okEval, val = pcall(evalExpression, tok)
+        local okEval, val = getVal(tok)
         if not okEval then
+            if type(val) == "table" and val.pow_too_large then
+                error(string.format("常数 '%s' 数值过大: 约 %d 位十进制数, 超过上限 %d 位",
+                    tok, val.digits, val.limit))
+            end
             error("常数 '" .. tok .. "' 求值失败: " .. tostring(val))
         end
         if ratIsZero(val) or val.neg then
@@ -2343,9 +2509,13 @@ local function parseInput()
     end
 
     local nTok = tokensIn[m + 2]
-    local okN, Nval = pcall(evalExpression, nTok)
+    local okN, Nval = getVal(nTok)
     if not okN then
-        error("目标 N '" .. nTok .. "' 求值失败: " .. tostring(Nval))
+        if type(Nval) == "table" and Nval.pow_too_large then
+            Nval = { lazyHuge = true, digits = Nval.digits, text = nTok }
+        else
+            error("目标 N '" .. nTok .. "' 求值失败: " .. tostring(Nval))
+        end
     end
 
     table.sort(raw, function(x, y)
