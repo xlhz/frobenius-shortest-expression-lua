@@ -1856,6 +1856,21 @@ local function shortestExpression(A, N, fText)
         end
     end
 
+    local targetLog = logAbs(N)
+    local targetDigits = targetLog ~= nil and math.max(1, math.floor(targetLog) + 1) or 1
+    local bigInit = targetDigits > 20000 or (#N.num + #N.den > 2000)
+    local initT0 = os.clock()
+    local function initMsg(msg)
+        if bigInit then
+            io.stderr:write(string.format("[初始化 %.2fs] %s\n", os.clock() - initT0, msg))
+            io.stderr:flush()
+        end
+    end
+    if bigInit then
+        initMsg(string.format("超大目标(约 %d 位), 开始构建前向表; 搜索空间极大, 后续每 2 秒输出运算心跳",
+            targetDigits))
+    end
+
     local forwardConsts = {}
     local digitConsts = {}
     for i = 1, #A do
@@ -1878,6 +1893,7 @@ local function shortestExpression(A, N, fText)
     if #digitConsts > 0 then
         distD, digitCap = makeDigitTable(digitConsts)
     end
+    initMsg("前向表与数字表就绪, 计算初始上界与缩放搜索")
 
     local start = N
     local nKey = ratKey(start)
@@ -2273,6 +2289,8 @@ local function shortestExpression(A, N, fText)
     end
 
     consider(start, 0)
+    initMsg(string.format("初始上界计算完成 (当前最好 %s 步), 准备启发式",
+        tostring(bestCost)))
 
     if bestCost ~= math.huge and bestCost > 1000000 then
         error(string.format("表达式过长(至少 %d 步), 请检查常数与目标数", bestCost))
@@ -2289,6 +2307,12 @@ local function shortestExpression(A, N, fText)
             M = cand
         end
     end
+    local oneVal = { neg = false, num = { 1 }, den = { 1 } }
+    local useLogFormula = ratCmp(M, oneVal) > 0
+    local logM = logAbs(M)
+    local logCmax = logAbs(cmax)
+    local logMminus1 = useLogFormula and logAbs(ratSub(M, oneVal)) or nil
+    local EXACT_H_MAX = 1024
     local bound = { [0] = { neg = false, num = {}, den = { 1 } } }
     local boundLog = {}
     local maxBound = 0
@@ -2312,6 +2336,19 @@ local function shortestExpression(A, N, fText)
             return 0
         end
         local lf = logAbs(f)
+        if useLogFormula then
+            local x = (lf - logCmax + logMminus1) / logM
+            if x > EXACT_H_MAX then
+                local k = math.floor(x - 1e-6)
+                if k < 1 then
+                    k = 1
+                end
+                if bestCost ~= math.huge and k >= bestCost then
+                    return bestCost
+                end
+                return k
+            end
+        end
         ensureBound(1)
         local function le(k)
             local diff = lf - boundLog[k]
@@ -2832,15 +2869,21 @@ local function shortestExpression(A, N, fText)
     end
 
     local restored = loadCheckpoint()
+    initMsg("计算起点启发值")
     local startH = heuristic(start)
     if not restored and nKey ~= nil and startH < bestCost then
         best[nKey] = 0
         stateCount = stateCount + 1
         seqCounter = seqCounter + 1
-        seqCounter = seqCounter + 1
         queuePush({ x = start, k = nKey, g = 0, f = startH, seq = seqCounter })
     end
     writeAnswer(bestCost, render())
+    if bigInit then
+        initMsg(string.format("初始化完成, 起点启发 h=%s, 待扩展 %d, 开始 A* 搜索",
+            tostring(startH), heapCount))
+        progressBegin()
+    end
+    local lastBigMsg = os.clock()
 
     while heapCount > 0 do
         local item = queuePop()
@@ -2889,13 +2932,24 @@ local function shortestExpression(A, N, fText)
         end
         if u ~= nil and best[uk] == g then
             consider(u, g)
+            if bigInit then
+                local now = os.clock()
+                if pops == 1 or now - lastBigMsg >= 1.0 then
+                    lastBigMsg = now
+                    io.stderr:write(string.format(
+                        "[搜索 %.1fs] 扩展第 %d 步: 状态约 %d limbs, g=%d, f=%.0f, 待扩展 %d\n",
+                        now - clock0, pops, #u.num + #u.den, g, item.f, heapCount))
+                    io.stderr:flush()
+                end
+            end
 
             local ng = g + 1
             if ng < bestCost then
                 local budget = bestCost - ng
                 local logU = logAbs(u)
                 local cutLog = nil
-                if bestCost ~= math.huge and budget >= 2 and logU ~= nil then
+                if bestCost ~= math.huge and budget >= 2 and budget - 1 <= EXACT_H_MAX
+                    and logU ~= nil then
                     ensureBound(budget - 1)
                     cutLog = boundLog[budget - 1]
                 end
@@ -2945,6 +2999,9 @@ local function shortestExpression(A, N, fText)
         end
     end
 
+    if bigInit then
+        progressEnd()
+    end
     local ops = assemble()
     if ops ~= nil then
         report(true, string.format("[t=%ss] 已证明最优: ", stamp()))
