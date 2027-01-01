@@ -274,6 +274,416 @@ local function constLimbsList(A)
     return L
 end
 
+local function limbsFromDecimal(s)
+    local l = {}
+    local i = #s
+    while i > 0 do
+        local j = i - 6
+        if j < 1 then
+            j = 1
+        end
+        l[#l + 1] = tonumber(s:sub(j, i))
+        i = j - 1
+    end
+    return trimLimbs(l)
+end
+
+local function limbsToDecimal(l)
+    if #l == 0 then
+        return "0"
+    end
+    local chunks = { tostring(l[#l]) }
+    for i = #l - 1, 1, -1 do
+        chunks[#chunks + 1] = string.format("%07d", l[i])
+    end
+    return table.concat(chunks)
+end
+
+-- 大整数带余除法: a = q * b + r, 0 <= r < b, b > 0
+local function divmodLimbs(a, b)
+    local c = cmpLimbs(a, b)
+    if c < 0 then
+        return {}, a
+    end
+    if c == 0 then
+        return { 1 }, {}
+    end
+    local sa = trySmall(a)
+    local sb = trySmall(b)
+    if sa ~= nil and sb ~= nil then
+        return limbsFromInt(sa // sb), limbsFromInt(sa % sb)
+    end
+    if #b == 1 then
+        local q, rem = divmodBigConst(a, b[1], b)
+        return q, rem == 0 and {} or limbsFromInt(rem)
+    end
+
+    local nb = #b
+    local topB = b[nb] + (nb >= 2 and b[nb - 1] / BASE or 0)
+    local q = {}
+    local rem = {}
+    for i = #a, 1, -1 do
+        local cur = { a[i] }
+        for j = 1, #rem do
+            cur[j + 1] = rem[j]
+        end
+        trimLimbs(cur)
+        if cmpLimbs(cur, b) < 0 then
+            rem = cur
+            q[i] = 0
+        else
+            local nc = #cur
+            local topC
+            if nc > nb then
+                topC = cur[nc] * BASE + (cur[nc - 1] or 0)
+                    + (cur[nc - 2] or 0) / BASE
+            else
+                topC = cur[nc] + (cur[nc - 1] or 0) / BASE
+                    + (cur[nc - 2] or 0) / (BASE * BASE)
+            end
+            local qd = math.floor(topC / topB)
+            if qd < 0 then
+                qd = 0
+            elseif qd >= BASE then
+                qd = BASE - 1
+            end
+            local prod = mulLimbs(b, { qd })
+            while qd > 0 and cmpLimbs(prod, cur) > 0 do
+                qd = qd - 1
+                prod = subLimbs(prod, b)
+            end
+            while true do
+                local nextProd = addLimbs(prod, b)
+                if cmpLimbs(nextProd, cur) <= 0 then
+                    qd = qd + 1
+                    prod = nextProd
+                else
+                    break
+                end
+            end
+            q[i] = qd
+            rem = subLimbs(cur, prod)
+        end
+    end
+    return trimLimbs(q), trimLimbs(rem)
+end
+
+local function gcdLimbs(a, b)
+    trimLimbs(a)
+    trimLimbs(b)
+    local sa = trySmall(a)
+    local sb = trySmall(b)
+    if sa ~= nil and sb ~= nil then
+        local x, y = sa, sb
+        while y ~= 0 do
+            x, y = y, x % y
+        end
+        return limbsFromInt(x)
+    end
+    while #b > 0 do
+        local q, r = divmodLimbs(a, b)
+        a, b = b, r
+    end
+    return a
+end
+
+local function powLimbs(base, exp)
+    if exp == 0 then
+        return { 1 }
+    end
+    if #base == 0 then
+        return {}
+    end
+    local res = { 1 }
+    local cur = base
+    local e = exp
+    while e > 0 do
+        if e % 2 == 1 then
+            res = mulLimbs(res, cur)
+        end
+        e = e // 2
+        if e > 0 then
+            cur = mulLimbs(cur, cur)
+        end
+    end
+    return res
+end
+
+local function bigModSmall(l, m)
+    local s = trySmall(l)
+    if s ~= nil then
+        return s % m
+    end
+    local q, rem = divmodBigConst(l, m, limbsFromInt(m))
+    return rem
+end
+
+-- ---------------------------------------------------------------------------
+-- 精确有理数: {neg, num=limb数组, den=limb数组}, den 恒 >= 1 且约分
+-- ---------------------------------------------------------------------------
+
+local function signedAddLimbs(negA, a, negB, b)
+    if negA == negB then
+        return negA, addLimbs(a, b)
+    end
+    local c = cmpLimbs(a, b)
+    if c == 0 then
+        return false, {}
+    end
+    if c > 0 then
+        return negA, subLimbs(a, b)
+    end
+    return negB, subLimbs(b, a)
+end
+
+local function normalizeRat(neg, num, den)
+    trimLimbs(num)
+    trimLimbs(den)
+    if #num == 0 then
+        return { neg = false, num = {}, den = { 1 } }
+    end
+    if #den == 0 then
+        den = { 1 }
+    end
+    local si = trySmall(num)
+    local sj = trySmall(den)
+    if si ~= nil and sj ~= nil then
+        local x, y = si, sj
+        while y ~= 0 do
+            x, y = y, x % y
+        end
+        if x > 1 then
+            si = si // x
+            sj = sj // x
+        end
+        return { neg = neg, num = limbsFromInt(si), den = limbsFromInt(sj) }
+    end
+    local g = gcdLimbs(num, den)
+    if not (#g == 1 and g[1] == 1) then
+        local q1 = divmodLimbs(num, g)
+        local q2 = divmodLimbs(den, g)
+        num, den = q1, q2
+    end
+    return { neg = neg, num = num, den = den }
+end
+
+local function ratKey(f)
+    local numKey = #f.num == 0 and "0" or table.concat(f.num, ",")
+    return (f.neg and "-" or "") .. numKey .. "/" .. table.concat(f.den, ",")
+end
+
+local function ratIsZero(f)
+    return #f.num == 0
+end
+
+local function ratCmp(a, b)
+    if ratIsZero(a) then
+        if ratIsZero(b) then
+            return 0
+        end
+        return b.neg and 1 or -1
+    end
+    if ratIsZero(b) then
+        return a.neg and -1 or 1
+    end
+    if a.neg ~= b.neg then
+        return a.neg and -1 or 1
+    end
+    local c = cmpLimbs(mulLimbs(a.num, b.den), mulLimbs(b.num, a.den))
+    if a.neg then
+        return -c
+    end
+    return c
+end
+
+local function ratEquals(a, b)
+    return ratCmp(a, b) == 0
+end
+
+local function ratNeg(a)
+    if ratIsZero(a) then
+        return a
+    end
+    return { neg = not a.neg, num = a.num, den = a.den }
+end
+
+local function ratAdd(a, b)
+    local an = mulLimbs(a.num, b.den)
+    local bn = mulLimbs(b.num, a.den)
+    local den = mulLimbs(a.den, b.den)
+    local neg, num = signedAddLimbs(a.neg, an, b.neg, bn)
+    return normalizeRat(neg, num, den)
+end
+
+local function ratSub(a, b)
+    return ratAdd(a, ratNeg(b))
+end
+
+local function ratMul(a, b)
+    if ratIsZero(a) or ratIsZero(b) then
+        return { neg = false, num = {}, den = { 1 } }
+    end
+    local neg = a.neg ~= b.neg
+    local num = mulLimbs(a.num, b.num)
+    local den = mulLimbs(a.den, b.den)
+    return normalizeRat(neg, num, den)
+end
+
+local function ratDiv(a, b)
+    if ratIsZero(b) then
+        error("表达式中出现除以 0")
+    end
+    if ratIsZero(a) then
+        return { neg = false, num = {}, den = { 1 } }
+    end
+    local neg = a.neg ~= b.neg
+    local num = mulLimbs(a.num, b.den)
+    local den = mulLimbs(a.den, b.num)
+    return normalizeRat(neg, num, den)
+end
+
+local function ratInverse(a)
+    return ratDiv({ neg = false, num = { 1 }, den = { 1 } }, a)
+end
+
+local function ratToString(a)
+    local num = limbsToDecimal(a.num)
+    local den = limbsToDecimal(a.den)
+    if a.neg and #a.num > 0 then
+        num = "-" .. num
+    end
+    if #a.den == 1 and a.den[1] == 1 then
+        return num
+    end
+    return num .. "/" .. den
+end
+
+local POW_EXP_LIMIT = 1000000
+
+local function ratPow(base, expRat)
+    if #expRat.den ~= 1 or expRat.den[1] ~= 1 then
+        error("指数必须是整数")
+    end
+    local e = trySmall(expRat.num)
+    if e == nil or e > POW_EXP_LIMIT then
+        error("指数过大")
+    end
+    if e == 0 then
+        if ratIsZero(base) then
+            error("0 的 0 次幂无定义")
+        end
+        return { neg = false, num = { 1 }, den = { 1 } }
+    end
+    if expRat.neg then
+        if ratIsZero(base) then
+            error("0 不能取负指数")
+        end
+        base = ratInverse(base)
+    end
+    local num = powLimbs(base.num, e)
+    local den = powLimbs(base.den, e)
+    local neg = base.neg and (e % 2 == 1)
+    return normalizeRat(neg, num, den)
+end
+
+-- 支持 + - * / ^ 与括号、一元负号的精确有理数表达式求值。
+local function evalExpression(token)
+    local pos = 1
+    local len = #token
+    local function err(msg)
+        error("表达式无效: " .. token .. " (" .. msg .. ")")
+    end
+    local parseExpr, parseTerm, parseUnary, parsePower, parsePrimary
+
+    parsePrimary = function()
+        if pos > len then
+            err("表达式不完整")
+        end
+        local c = token:sub(pos, pos)
+        if c == "(" then
+            pos = pos + 1
+            local v = parseExpr()
+            if pos > len or token:sub(pos, pos) ~= ")" then
+                err("缺少右括号")
+            end
+            pos = pos + 1
+            return v
+        end
+        local start = pos
+        while pos <= len and token:sub(pos, pos):match("%d") do
+            pos = pos + 1
+        end
+        if pos == start then
+            err("无法识别的字符 '" .. c .. "'")
+        end
+        return normalizeRat(false, limbsFromDecimal(token:sub(start, pos - 1)), { 1 })
+    end
+
+    parsePower = function()
+        local v = parsePrimary()
+        if pos <= len and token:sub(pos, pos) == "^" then
+            pos = pos + 1
+            local e = parseUnary()
+            v = ratPow(v, e)
+        end
+        return v
+    end
+
+    parseUnary = function()
+        if pos <= len then
+            local c = token:sub(pos, pos)
+            if c == "-" then
+                pos = pos + 1
+                return ratNeg(parseUnary())
+            elseif c == "+" then
+                pos = pos + 1
+                return parseUnary()
+            end
+        end
+        return parsePower()
+    end
+
+    parseTerm = function()
+        local v = parseUnary()
+        while pos <= len do
+            local c = token:sub(pos, pos)
+            if c == "*" then
+                pos = pos + 1
+                v = ratMul(v, parseUnary())
+            elseif c == "/" then
+                pos = pos + 1
+                v = ratDiv(v, parseUnary())
+            else
+                break
+            end
+        end
+        return v
+    end
+
+    parseExpr = function()
+        local v = parseTerm()
+        while pos <= len do
+            local c = token:sub(pos, pos)
+            if c == "+" then
+                pos = pos + 1
+                v = ratAdd(v, parseTerm())
+            elseif c == "-" then
+                pos = pos + 1
+                v = ratSub(v, parseTerm())
+            else
+                break
+            end
+        end
+        return v
+    end
+
+    local v = parseExpr()
+    if pos <= len then
+        err("无法识别的字符 '" .. token:sub(pos, pos) .. "'")
+    end
+    return v
+end
+
 -- ---------------------------------------------------------------------------
 -- 通用工具
 -- ---------------------------------------------------------------------------
@@ -349,17 +759,91 @@ end
 -- 余数图 + Dijkstra；采用重复入堆和过期项跳过。
 -- ---------------------------------------------------------------------------
 
-local function frobenius(A)
-    local m = A[1] -- A 已升序排序
+local function valueToLimbs(v)
+    if type(v) == "number" then
+        return limbsFromInt(v)
+    end
+    return v.limbs
+end
 
-    if m == 1 or gcdAll(A) ~= 1 then
+local function addValueLimbs(v, bLimbs)
+    if type(v) == "number" then
+        local s = trySmall(bLimbs)
+        if s ~= nil and v <= MAXINT - s then
+            return v + s
+        end
+        return makeValue(addLimbs(limbsFromInt(v), bLimbs))
+    end
+    return makeValue(addLimbs(v.limbs, bLimbs))
+end
+
+local function subValueLimbs(v, bLimbs)
+    if type(v) == "number" then
+        local s = trySmall(bLimbs)
+        if s ~= nil and v >= s then
+            return v - s
+        end
+        return makeValue(subLimbs(limbsFromInt(v), bLimbs))
+    end
+    return makeValue(subLimbs(v.limbs, bLimbs))
+end
+
+local FROBENIUS_CAP = 1000000
+
+-- 有理数常数的 Frobenius: 通分到整数半群, 求最大的不可表示非负整数; 无有限答案输出 -1。
+local function frobenius(A)
+    local L = { 1 }
+    for i = 1, #A do
+        local den = A[i].den
+        local g = gcdLimbs(L, den)
+        local q = divmodLimbs(L, g)
+        L = mulLimbs(q, den)
+    end
+
+    local P = {}
+    for i = 1, #A do
+        local mult = divmodLimbs(L, A[i].den)
+        P[i] = mulLimbs(A[i].num, mult)
+    end
+
+    local g = P[1]
+    for i = 2, #P do
+        g = gcdLimbs(g, P[i])
+    end
+    local d = gcdLimbs(g, L)
+    if cmpLimbs(d, g) ~= 0 then
         return -1
     end
 
-    local ALimbs = constLimbsList(A)
-    local dist = {}
-    local heap = {}
+    local L2 = divmodLimbs(L, g)
+    local Q = {}
+    for i = 1, #P do
+        Q[i] = divmodLimbs(P[i], g)
+    end
 
+    local qmin = Q[1]
+    for i = 2, #Q do
+        if cmpLimbs(Q[i], qmin) < 0 then
+            qmin = Q[i]
+        end
+    end
+    if #qmin == 1 and qmin[1] == 1 then
+        return -1
+    end
+    local m0 = trySmall(qmin)
+    if m0 == nil or m0 > FROBENIUS_CAP then
+        io.stderr:write("Frobenius 余数图规模过大(最小通分常数超过上限), 已跳过并输出 -1\n")
+        io.stderr:flush()
+        return -1
+    end
+
+    local residue = {}
+    for i = 1, #Q do
+        residue[i] = bigModSmall(Q[i], m0)
+    end
+
+    local dist = { [0] = 0 }
+    local heap = {}
     local function less(x, y)
         local c = cmpValue(x.d, y.d)
         if c ~= 0 then
@@ -367,28 +851,22 @@ local function frobenius(A)
         end
         return x.r < y.r
     end
-
-    dist[0] = 0
     heapPush(heap, { r = 0, d = 0 }, less)
 
     while #heap > 0 do
         local item = heapPop(heap, less)
-        local r, d = item.r, item.d
-
-        -- 跳过重复入堆产生的过期记录。
-        if dist[r] == d then
-            for i = 1, #A do
-                local a = A[i]
-                local am = a % m
+        local r, dVal = item.r, item.d
+        if dist[r] == dVal then
+            for i = 1, #Q do
+                local am = residue[i]
                 if am ~= 0 then
                     local nr
-                    if r >= m - am then
-                        nr = r - (m - am)
+                    if r >= m0 - am then
+                        nr = r - (m0 - am)
                     else
                         nr = r + am
                     end
-
-                    local nd = addValueConst(d, a, ALimbs[i])
+                    local nd = addValueLimbs(dVal, Q[i])
                     local old = dist[nr]
                     if old == nil or cmpValue(nd, old) < 0 then
                         dist[nr] = nd
@@ -399,19 +877,65 @@ local function frobenius(A)
         end
     end
 
-    local answer = nil
-    for r = 1, m - 1 do
-        local d = dist[r]
-        if d == nil then
-            error("Frobenius 计算失败：余数图不可达")
+    if #L2 == 1 and L2[1] == 1 then
+        local maxD = nil
+        for r = 1, m0 - 1 do
+            local dv = dist[r]
+            if dv == nil then
+                return -1
+            end
+            if maxD == nil or cmpValue(dv, maxD) > 0 then
+                maxD = dv
+            end
         end
-        local candidate = subValueConst(d, m, ALimbs[1])
-        if answer == nil or cmpValue(candidate, answer) > 0 then
-            answer = candidate
+        if maxD == nil then
+            return -1
         end
+        return subValueLimbs(maxD, limbsFromInt(m0))
     end
 
-    return answer
+    local r0 = bigModSmall(L2, m0)
+    local qcache = {}
+    local bestX = nil
+    for c = 0, m0 - 1 do
+        local r = (r0 * c) % m0
+        local dv = dist[r]
+        if dv ~= nil and not (type(dv) == "number" and dv == 0) then
+            local q = qcache[r]
+            if q == nil then
+                local dl = valueToLimbs(dv)
+                if #dl == 0 then
+                    q = {}
+                else
+                    local dm1 = subLimbs(dl, { 1 })
+                    q = divmodLimbs(dm1, L2)
+                end
+                qcache[r] = q
+            end
+            if #q > 0 then
+                local cand = nil
+                local qs = trySmall(q)
+                if qs ~= nil then
+                    if qs >= c then
+                        cand = limbsFromInt(qs - ((qs - c) % m0))
+                    end
+                elseif #q > 1 or (q[1] or 0) >= c then
+                    local diff = subLimbs(q, limbsFromInt(c))
+                    local rem = bigModSmall(diff, m0)
+                    cand = subLimbs(q, limbsFromInt(rem))
+                end
+                if cand ~= nil and #cand > 0 then
+                    if bestX == nil or cmpLimbs(cand, bestX) > 0 then
+                        bestX = cand
+                    end
+                end
+            end
+        end
+    end
+    if bestX == nil then
+        return -1
+    end
+    return makeValue(bestX)
 end
 
 -- ---------------------------------------------------------------------------
@@ -419,7 +943,7 @@ end
 -- 反向建图 + A*。
 -- ---------------------------------------------------------------------------
 
-local function makeExpression(ops)
+local function makeExpression(ops, tokens)
     local parts = { "0" }
     local leftParens = 0
     local topPrec = 3
@@ -432,28 +956,37 @@ local function makeExpression(ops)
             parts[#parts + 1] = ")"
         end
         parts[#parts + 1] = op.symbol
-        parts[#parts + 1] = tostring(op.value)
+        parts[#parts + 1] = tokens[op.cidx]
         topPrec = prec
     end
 
     return string.rep("(", leftParens) .. table.concat(parts)
 end
 
-local function fallbackExpression(A, N, hasOne)
-    if hasOne then
-        -- N 次 +1，操作数为 N。
-        local expr = string.rep("(", N) .. "0" .. string.rep("+1)", N)
-        return N, expr
+local function fallbackOps(A, N, hasOne, oneIdx)
+    if #N.den ~= 1 or N.den[1] ~= 1 then
+        return nil, nil
     end
-
-    -- 选任意 a：先做 N 次 +a 得到 Na，再精确除以 a 得到 N。
-    -- 这是 N+1 步的通用可行方案。
-    local a = A[1]
-    local expr = string.rep("(", N + 1)
-        .. "0"
-        .. string.rep("+" .. tostring(a) .. ")", N)
-        .. "/" .. tostring(a) .. ")"
-    return N + 1, expr
+    local mag = trySmall(N.num)
+    if mag == nil or mag > 1000000 then
+        return nil, nil
+    end
+    local cidx = hasOne and oneIdx or 1
+    local isOneConst = hasOne and #A[oneIdx].num == 1 and A[oneIdx].num[1] == 1
+        and #A[oneIdx].den == 1 and A[oneIdx].den[1] == 1
+    local ops = {}
+    local sym = N.neg and "-" or "+"
+    if isOneConst then
+        for i = 1, mag do
+            ops[i] = { symbol = sym, cidx = cidx }
+        end
+        return mag, ops
+    end
+    for i = 1, mag do
+        ops[i] = { symbol = sym, cidx = cidx }
+    end
+    ops[mag + 1] = { symbol = "/", cidx = cidx }
+    return mag + 1, ops
 end
 
 -- 前向 BFS 表：distF[x] 为从 0 到 x（所有中间值不超过 cap）的最少步数。
@@ -510,7 +1043,7 @@ local function parseFracKey(k)
     return { neg = neg, num = num, den = den, key = raw }
 end
 
-local function makeForwardTable(A, cap)
+local function makeForwardTable(consts, cap)
     local distF = { [0] = 0 }
     local queue = { 0 }
     local head = 1
@@ -518,9 +1051,8 @@ local function makeForwardTable(A, cap)
         local x = queue[head]
         head = head + 1
         local d = distF[x] + 1
-        for i = 1, #A do
-            local a = A[i]
-            -- a 超过 cap 时加减乘都不会落在表内，且可能整数溢出。
+        for i = 1, #consts do
+            local a = consts[i].val
             if a <= cap then
                 local y = x + a
                 if y <= cap and distF[y] == nil then
@@ -555,7 +1087,7 @@ local function makeForwardTable(A, cap)
 end
 
 -- 按前向表回溯出 0 -> target 的正向操作序列。
-local function forwardPathFromTable(distF, A, target, cap)
+local function forwardPathFromTable(distF, consts, target, cap)
     local total = distF[target]
     if total == nil then
         return nil
@@ -565,25 +1097,26 @@ local function forwardPathFromTable(distF, A, target, cap)
     while cur ~= 0 do
         local d = distF[cur]
         local picked = nil
-        for i = 1, #A do
-            local a = A[i]
+        for i = 1, #consts do
+            local a = consts[i].val
+            local cidx = consts[i].cidx
             if cur >= a and distF[cur - a] == d - 1 then
-                picked = { symbol = "+", value = a }
+                picked = { symbol = "+", cidx = cidx }
                 cur = cur - a
                 break
             end
             if cur <= cap - a and distF[cur + a] == d - 1 then
-                picked = { symbol = "-", value = a }
+                picked = { symbol = "-", cidx = cidx }
                 cur = cur + a
                 break
             end
             if a > 1 and cur % a == 0 and distF[cur // a] == d - 1 then
-                picked = { symbol = "*", value = a }
+                picked = { symbol = "*", cidx = cidx }
                 cur = cur // a
                 break
             end
             if cur > 0 and a <= cap // cur and distF[cur * a] == d - 1 then
-                picked = { symbol = "/", value = a }
+                picked = { symbol = "/", cidx = cidx }
                 cur = cur * a
                 break
             end
@@ -605,8 +1138,8 @@ local function forwardPathFromTable(distF, A, target, cap)
 end
 
 -- 小数（余数）的加减表示：只使用 +a 与 -a。
-local function makeDigitTable(A)
-    local U = A[#A]
+local function makeDigitTable(consts)
+    local U = consts[#consts].val
     local cap
     if U <= 2500000 then
         cap = 4 * U + 8
@@ -621,8 +1154,8 @@ local function makeDigitTable(A)
         local x = queue[head]
         head = head + 1
         local d = distD[x] + 1
-        for i = 1, #A do
-            local a = A[i]
+        for i = 1, #consts do
+            local a = consts[i].val
             if a <= cap then
                 local y = x + a
                 if y <= cap and distD[y] == nil then
@@ -644,12 +1177,12 @@ local function makeDigitTable(A)
 end
 
 -- 用“除以常数 + 小余数”的递归分解构造合法表达式，得到与 N 的对数同阶的步数上界。
-local function buildByRadix(A, N, distD, digitCap)
-    if A[#A] <= 1 then
-        return nil, nil
-    end
-
+-- N 为大整数 limb 数组(非负); digitConsts 为可用于基数分解与余数构造的正整数常数。
+local function buildByRadix(digitConsts, A, Nlimbs, distD, digitCap)
     local function digitOps(r)
+        if r == 0 then
+            return {}
+        end
         local total = distD[r]
         if total == nil then
             return nil
@@ -659,16 +1192,17 @@ local function buildByRadix(A, N, distD, digitCap)
         while cur ~= 0 do
             local d = distD[cur]
             local picked = nil
-            for i = 1, #A do
-                local a = A[i]
+            for i = 1, #digitConsts do
+                local a = digitConsts[i].val
+                local cidx = digitConsts[i].cidx
                 if a <= digitCap then
                     if cur >= a and distD[cur - a] == d - 1 then
-                        picked = { symbol = "+", value = a }
+                        picked = { symbol = "+", cidx = cidx }
                         cur = cur - a
                         break
                     end
                     if cur + a <= digitCap and distD[cur + a] == d - 1 then
-                        picked = { symbol = "-", value = a }
+                        picked = { symbol = "-", cidx = cidx }
                         cur = cur + a
                         break
                     end
@@ -678,6 +1212,9 @@ local function buildByRadix(A, N, distD, digitCap)
                 return nil
             end
             back[#back + 1] = picked
+            if #back > total then
+                return nil
+            end
         end
 
         local ops = {}
@@ -692,52 +1229,85 @@ local function buildByRadix(A, N, distD, digitCap)
     local building = {}
     local nodes = 0
 
-    local function build(x)
-        if x == 0 then
+    local function build(xl)
+        if #xl == 0 then
             return 0, {}
         end
-        local cached = memoCost[x]
+        local key = table.concat(xl, ",")
+        local cached = memoCost[key]
         if cached ~= nil then
-            return cached, memoOps[x]
+            return cached, memoOps[key]
         end
-        if building[x] then
+        if building[key] then
             return nil, nil
         end
         nodes = nodes + 1
         if nodes > 200000 then
             return nil, nil
         end
-        building[x] = true
+        building[key] = true
 
         local bestCost, bestOps = nil, nil
         for i = 1, #A do
-            if A[i] == x then
-                bestCost, bestOps = 1, { { symbol = "+", value = x } }
+            local e = A[i]
+            if #e.den == 1 and e.den[1] == 1 and cmpLimbs(e.num, xl) == 0 then
+                bestCost, bestOps = 1, { { symbol = "+", cidx = i } }
                 break
             end
         end
 
-        if bestCost == nil and x < A[1] then
-            local ops = digitOps(x)
+        local xs = trySmall(xl)
+        if bestCost == nil and xs ~= nil and xs <= digitCap then
+            local ops = digitOps(xs)
             if ops ~= nil then
                 bestCost, bestOps = #ops, ops
             end
         end
 
         if bestCost == nil then
-            for i = 1, #A do
-                local a = A[i]
-                if a > 1 then
-                    local q = x // a
-                    local cands = {
-                        { q = q, neg = false, r = x - q * a },
-                        { q = q + 1, neg = true, r = (q + 1) * a - x },
-                    }
-                    for k = 1, 2 do
-                        local cand = cands[k]
-                        if cand.q < x then
-                            local subCost, subOps = build(cand.q)
-                            local rOps = digitOps(cand.r)
+            for bi = 1, #digitConsts do
+                local base = digitConsts[bi]
+                local b = base.val
+                if b > 1 then
+                    local qs1, rs1, qs2, rs2
+                    local ql1, ql2
+                    if xs ~= nil then
+                        qs1 = xs // b
+                        rs1 = xs - qs1 * b
+                        qs2 = qs1 + 1
+                        rs2 = b - rs1
+                    else
+                        local ql, rem = divmodBigConst(xl, b, limbsFromInt(b))
+                        ql1 = ql
+                        rs1 = rem
+                        ql2 = addLimbs(ql, { 1 })
+                        rs2 = b - rem
+                    end
+                    for cand = 1, 2 do
+                        local qs, ql, r, negRem
+                        if cand == 1 then
+                            qs, ql, r, negRem = qs1, ql1, rs1, false
+                        else
+                            qs, ql, r, negRem = qs2, ql2, rs2, true
+                        end
+                        local lessX
+                        if qs ~= nil then
+                            lessX = qs < xs
+                        else
+                            lessX = cmpLimbs(ql, xl) < 0
+                        end
+                        if lessX and r <= digitCap then
+                            local subCost, subOps
+                            if qs ~= nil then
+                                if qs == 0 then
+                                    subCost, subOps = 0, {}
+                                else
+                                    subCost, subOps = build(limbsFromInt(qs))
+                                end
+                            else
+                                subCost, subOps = build(ql)
+                            end
+                            local rOps = digitOps(r)
                             if subCost ~= nil and rOps ~= nil then
                                 local cost = subCost + 1 + #rOps
                                 if bestCost == nil or cost < bestCost then
@@ -745,15 +1315,14 @@ local function buildByRadix(A, N, distD, digitCap)
                                     for j = 1, #subOps do
                                         ops[#ops + 1] = subOps[j]
                                     end
-                                    ops[#ops + 1] = { symbol = "*", value = a }
+                                    ops[#ops + 1] = { symbol = "*", cidx = base.cidx }
                                     for j = 1, #rOps do
                                         local op = rOps[j]
-                                        if cand.neg then
-                                            if op.symbol == "+" then
-                                                ops[#ops + 1] = { symbol = "-", value = op.value }
-                                            else
-                                                ops[#ops + 1] = { symbol = "+", value = op.value }
-                                            end
+                                        if negRem then
+                                            ops[#ops + 1] = {
+                                                symbol = (op.symbol == "+" and "-" or "+"),
+                                                cidx = op.cidx,
+                                            }
                                         else
                                             ops[#ops + 1] = op
                                         end
@@ -767,16 +1336,22 @@ local function buildByRadix(A, N, distD, digitCap)
             end
         end
 
-        building[x] = nil
-        memoCost[x] = bestCost
-        memoOps[x] = bestOps
+        building[key] = nil
+        memoCost[key] = bestCost
+        memoOps[key] = bestOps
         return bestCost, bestOps
     end
 
-    return build(N)
+    return build(Nlimbs)
 end
 
 local function shortestExpression(A, N, fText)
+    local tokens = {}
+    for i = 1, #A do
+        local e = A[i]
+        tokens[i] = e.isExpr and ("[" .. e.text .. "]") or e.text
+    end
+
     local function writeAnswer(cost, expr)
         if expr == nil then
             return
@@ -805,173 +1380,275 @@ local function shortestExpression(A, N, fText)
 
     os.remove(ANSWER_FILE)
 
-    if N == 0 then
+    if ratIsZero(N) then
         emit(0, "0")
         return
     end
 
-    local contains = {}
-    local hasOne = false
-    for _, a in ipairs(A) do
-        contains[a] = true
-        if a == 1 then
+    local hasOne, oneIdx = false, nil
+    local equalIdx = nil
+    for i = 1, #A do
+        local e = A[i]
+        if e.isOne and not hasOne then
             hasOne = true
+            oneIdx = i
+        end
+        if equalIdx == nil and ratEquals(e, N) then
+            equalIdx = i
         end
     end
 
-    if contains[N] then
-        emit(1, "(0+" .. tostring(N) .. ")")
+    if equalIdx ~= nil then
+        emit(1, "(0+" .. tokens[equalIdx] .. ")")
         return
     end
 
-    if A[#A] == 1 then
-        local c, e = fallbackExpression(A, N, true)
-        emit(c, e)
-        return
+    if #A == 1 and A[1].isOne then
+        local c, ops = fallbackOps(A, N, true, 1)
+        if c ~= nil then
+            emit(c, makeExpression(ops, tokens))
+            return
+        end
+        if #N.den ~= 1 or N.den[1] ~= 1 then
+            error("无解: 仅用常数 1 只能得到整数")
+        end
+        error("表达式过长(超过 1000000 步)")
     end
 
-    local Amax = A[#A]
-    local ALimbs = constLimbsList(A)
-    local MLimbs = ALimbs[#A]
-
-    -- -----------------------------------------------------------------------
-    -- 有理数状态: 值 = (neg ? -1 : 1) * num / den, num、den 为非负 limb 数组,
-    -- 空数组表示 0, den 恒 >= 1, 并尽量约分。
-    -- -----------------------------------------------------------------------
-
-    local function signedAdd(negA, a, negB, b)
-        if negA == negB then
-            return negA, addLimbs(a, b)
+    -- 分母素因子必要条件: 目标约分分母的素因子必须都出现在常数乘积中。
+    do
+        local reach = { 1 }
+        for i = 1, #A do
+            reach = mulLimbs(reach, A[i].num)
+            reach = mulLimbs(reach, A[i].den)
         end
-        local c = cmpLimbs(a, b)
-        if c == 0 then
-            return false, {}
+        local d = { table.unpack(N.den) }
+        local guard = 0
+        while not (#d == 1 and d[1] == 1) do
+            local g = gcdLimbs(d, reach)
+            if #g == 1 and g[1] == 1 then
+                error("无解: 目标分母含无法由常数生成的素因子")
+            end
+            d = divmodLimbs(d, g)
+            guard = guard + 1
+            if guard > 4096 then
+                break
+            end
         end
-        if c > 0 then
-            return negA, subLimbs(a, b)
+        if not (#d == 1 and d[1] == 1) then
+            error("无解: 目标分母含无法由常数生成的素因子")
         end
-        return negB, subLimbs(b, a)
     end
 
-    local function reduce(neg, num, den)
-        trimLimbs(num)
-        trimLimbs(den)
-        if #num == 0 then
-            return { neg = false, num = {}, den = { 1 } }
-        end
-        if #den == 0 then
-            den = { 1 }
-        end
-        -- 分母只由常数相乘得到, 因此用常数因式约分即可覆盖绝大多数情况。
-        local round = 0
-        local changed = true
-        while changed and round < 20 do
-            changed = false
-            round = round + 1
-            for i = 1, #A do
-                local a = A[i]
-                if a > 1 then
-                    local aL = ALimbs[i]
-                    local qd, rd = divmodBigConst(den, a, aL)
-                    if rd == 0 then
-                        local qn, rn = divmodBigConst(num, a, aL)
-                        if rn == 0 then
-                            den = qd
-                            num = qn
-                            changed = true
-                            if #num == 0 then
-                                return { neg = false, num = {}, den = { 1 } }
-                            end
-                            if #den == 0 then
-                                den = { 1 }
-                            end
-                        end
-                    end
+    local forwardConsts = {}
+    local digitConsts = {}
+    for i = 1, #A do
+        local e = A[i]
+        if e.isInteger then
+            local v = trySmall(e.num)
+            if v ~= nil then
+                if v <= FORWARD_CAP then
+                    forwardConsts[#forwardConsts + 1] = { val = v, cidx = i }
+                end
+                if v <= 2500000 then
+                    digitConsts[#digitConsts + 1] = { val = v, cidx = i }
                 end
             end
         end
-        return { neg = neg, num = num, den = den }
     end
+
+    local distF = makeForwardTable(forwardConsts, FORWARD_CAP)
+    local distD, digitCap = { [0] = 0 }, 0
+    if #digitConsts > 0 then
+        distD, digitCap = makeDigitTable(digitConsts)
+    end
+
+    local start = N
+    local nKey = ratKey(start)
+
+    -- -----------------------------------------------------------------------
+    -- 有理数状态: 值 = (neg ? -1 : 1) * num / den, num、den 为非负 limb 数组,
+    -- 空数组表示 0, den 恒 >= 1 且约分。
+    -- -----------------------------------------------------------------------
 
     local function fracKey(f)
         local k = f.key
         if k ~= nil then
             return k
         end
-        local numKey = #f.num == 0 and "0" or table.concat(f.num, ",")
-        k = (f.neg and "-" or "") .. numKey .. "/" .. table.concat(f.den, ",")
+        k = ratKey(f)
         f.key = k
         return k
     end
 
-    -- u ± a = (num ± a*den) / den
-    local function addConst(f, sign, a, aL)
-        local ad = mulLimbs(f.den, aL)
-        local neg, num = signedAdd(f.neg, f.num, sign < 0, ad)
-        return reduce(neg, num, f.den)
+    local function addConst(f, sign, c)
+        local fnd = mulLimbs(f.num, c.den)
+        local cnd = mulLimbs(c.num, f.den)
+        local den = mulLimbs(f.den, c.den)
+        local neg, num = signedAddLimbs(f.neg, fnd, sign < 0, cnd)
+        return normalizeRat(neg, num, den)
     end
 
-    -- (num/den) * a
-    local function mulConst(f, a, aL)
-        local qd, rd = divmodBigConst(f.den, a, aL)
-        if rd == 0 then
-            return reduce(f.neg, f.num, qd)
-        end
-        return reduce(f.neg, mulLimbs(f.num, aL), f.den)
-    end
-
-    -- (num/den) / a; 整数阶段要求整除, 有理数阶段总是允许
-    local allowFrac = false
-    local function divConst(f, a, aL)
+    local function mulConst(f, c)
         if #f.num == 0 then
             return f
         end
-        local qn, rn = divmodBigConst(f.num, a, aL)
-        if rn == 0 then
-            return reduce(f.neg, qn, f.den)
-        end
-        if not allowFrac then
-            return nil
-        end
-        return reduce(f.neg, f.num, mulLimbs(f.den, aL))
+        return normalizeRat(f.neg ~= c.neg,
+            mulLimbs(f.num, c.num), mulLimbs(f.den, c.den))
     end
 
-    local minLimbs = limbsFromInt(1)
-    local start = reduce(false, limbsFromInt(N), minLimbs)
-    local nKey = fracKey(start)
+    local integerMode = true
+    for i = 1, #A do
+        if not A[i].isInteger then
+            integerMode = false
+            break
+        end
+    end
+    if #N.den ~= 1 or N.den[1] ~= 1 then
+        integerMode = false
+    end
+
+    -- (num/den) / c; 整数阶段要求整除, 有理数阶段总是允许
+    local allowFrac = not integerMode
+    local function divConst(f, c)
+        if #f.num == 0 then
+            return f
+        end
+        if not allowFrac then
+            if #f.den ~= 1 or f.den[1] ~= 1 then
+                return nil
+            end
+            local q, rem
+            if c.smallInt ~= nil then
+                local ql, remInt = divmodBigConst(f.num, c.smallInt, c.num)
+                if remInt ~= 0 then
+                    return nil
+                end
+                q, rem = ql, {}
+            else
+                q, rem = divmodLimbs(f.num, c.num)
+                if #rem ~= 0 then
+                    return nil
+                end
+            end
+            return normalizeRat(f.neg, q, { 1 })
+        end
+        if ratIsZero(c) then
+            return nil
+        end
+        return normalizeRat(f.neg ~= c.neg,
+            mulLimbs(f.num, c.den), mulLimbs(f.den, c.num))
+    end
 
     -- -----------------------------------------------------------------------
-    -- 上界与前向表
+    -- 初始上界
     -- -----------------------------------------------------------------------
 
     local cap = FORWARD_CAP
-    local distF = makeForwardTable(A, cap)
-    local distD, digitCap = makeDigitTable(A)
-    local radixCost, radixOps = buildByRadix(A, N, distD, digitCap)
-
-    local fallbackCost = hasOne and N or (N + 1)
-    local bestCost, bestOps = fallbackCost, nil
-    if fallbackCost <= 1000000 then
-        bestOps = {}
-        if hasOne then
-            for i = 1, N do
-                bestOps[i] = { symbol = "+", value = 1 }
-            end
-        else
-            local a = A[1]
-            for i = 1, N do
-                bestOps[i] = { symbol = "+", value = a }
-            end
-            bestOps[N + 1] = { symbol = "/", value = a }
-        end
-    end
-    if radixCost ~= nil and radixCost < bestCost then
-        bestCost, bestOps = radixCost, radixOps
-    end
-
+    local bestCost = math.huge
+    local bestOps = nil
     local meetKey, meetValue, meetG = nil, nil, nil
     local parent, parentOp = {}, {}
     local best, heap = {}, {}
+    local stateCount = 0
+
+    if not N.neg and #N.den == 1 and N.den[1] == 1 then
+        local v = trySmall(N.num)
+        if v ~= nil and distF[v] ~= nil then
+            local ops = forwardPathFromTable(distF, forwardConsts, v, cap)
+            if ops ~= nil then
+                bestCost = distF[v]
+                bestOps = ops
+            end
+        end
+        if #digitConsts > 0 then
+            local rc, rops = buildByRadix(digitConsts, A, N.num, distD, digitCap)
+            if rc ~= nil and rc < bestCost then
+                bestCost, bestOps = rc, rops
+            end
+        end
+    end
+
+    do
+        local fc, fops = fallbackOps(A, N, hasOne, oneIdx)
+        if fc ~= nil and fc < bestCost then
+            bestCost, bestOps = fc, fops
+        end
+    end
+
+    -- 从目标用乘法/除法缩放搜索, 尝试落入前向表的小整数, 得到初始上界。
+    do
+        local inverted = { ["+"] = "-", ["-"] = "+", ["*"] = "/", ["/"] = "*" }
+        local visited = { [nKey] = true }
+        local queue = { { f = start, depth = 0, ops = {} } }
+        local head = 1
+        local expansions = 0
+        local maxDepth = 4
+        while head <= #queue do
+            local cur = queue[head]
+            head = head + 1
+            local f = cur.f
+            if not f.neg and #f.num > 0 and #f.den == 1 and f.den[1] == 1 then
+                local v = trySmall(f.num)
+                if v ~= nil and distF[v] ~= nil then
+                    local total = cur.depth + distF[v]
+                    if total < bestCost then
+                        local buildOps = forwardPathFromTable(distF, forwardConsts, v, cap)
+                        if buildOps ~= nil then
+                            local ops = {}
+                            for j = 1, #buildOps do
+                                ops[#ops + 1] = buildOps[j]
+                            end
+                            for j = #cur.ops, 1, -1 do
+                                local op = cur.ops[j]
+                                ops[#ops + 1] = { symbol = inverted[op.symbol], cidx = op.cidx }
+                            end
+                            if #ops == total then
+                                bestCost, bestOps = total, ops
+                            end
+                        end
+                    end
+                end
+            end
+            if cur.depth < maxDepth and expansions < 40000 then
+                expansions = expansions + 1
+                for i = 1, #A do
+                    local c = A[i]
+                    for k = 1, 2 do
+                        local nf, sym
+                        if k == 1 then
+                            nf = mulConst(f, c)
+                            sym = "*"
+                        else
+                            if #f.num == 0 then
+                                nf = f
+                            else
+                                nf = normalizeRat(f.neg ~= c.neg,
+                                    mulLimbs(f.num, c.den), mulLimbs(f.den, c.num))
+                            end
+                            sym = "/"
+                        end
+                        if nf ~= nil then
+                            local nk = ratKey(nf)
+                            if not visited[nk] then
+                                visited[nk] = true
+                                local nops = {}
+                                for j = 1, #cur.ops do
+                                    nops[j] = cur.ops[j]
+                                end
+                                nops[#nops + 1] = { symbol = sym, cidx = i }
+                                queue[#queue + 1] = {
+                                    f = nf,
+                                    depth = cur.depth + 1,
+                                    ops = nops,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
 
     local function asSmallInt(f)
         if f.neg or #f.den ~= 1 or f.den[1] ~= 1 then
@@ -1001,32 +1678,62 @@ local function shortestExpression(A, N, fText)
 
     consider(start, 0)
 
-    if bestCost > 1000000 then
+    if bestCost ~= math.huge and bestCost > 1000000 then
         error(string.format("表达式过长(至少 %d 步), 请检查常数与目标数", bestCost))
     end
 
-    local powM = { minLimbs }
-    local function ensurePow(k)
-        while #powM <= k do
-            powM[#powM + 1] = mulLimbs(powM[#powM], MLimbs)
+    -- 容许启发: 每步 |x| <= |x| * M + cmax 的累积上界。
+    local cmax = A[#A]
+    local M = nil
+    for i = 1, #A do
+        local c = A[i]
+        local inv = normalizeRat(false, c.den, c.num)
+        local cand = ratCmp(c, inv) >= 0 and c or inv
+        if M == nil or ratCmp(cand, M) > 0 then
+            M = cand
         end
     end
-
-    -- 下界: |x| <= Amax^k, 即 |num| <= Amax^k * den
+    local bound = { [0] = { neg = false, num = {}, den = { 1 } } }
+    local maxBound = 0
+    local function ensureBound(k)
+        while maxBound < k do
+            maxBound = maxBound + 1
+            local prev = bound[maxBound - 1]
+            local byMul = ratMul(prev, M)
+            local byAdd = ratAdd(prev, cmax)
+            bound[maxBound] = ratCmp(byMul, byAdd) >= 0 and byMul or byAdd
+        end
+    end
+    local function boundGE(f, k)
+        local b = bound[k]
+        return cmpLimbs(mulLimbs(f.num, b.den), mulLimbs(b.num, f.den)) <= 0
+    end
     local function heuristic(f)
         if #f.num == 0 then
             return 0
         end
-        local k = 1
-        ensurePow(k)
-        while cmpLimbs(f.num, mulLimbs(powM[k], f.den)) > 0 do
-            k = k + 1
-            if k >= bestCost then
-                return k
+        local hi = 1
+        ensureBound(1)
+        while not boundGE(f, hi) do
+            if bestCost ~= math.huge and hi >= bestCost then
+                return bestCost
             end
-            ensurePow(k)
+            hi = hi * 2
+            ensureBound(hi)
         end
-        return k
+        if hi == 1 then
+            return 1
+        end
+        local lo, right = 1, hi
+        while lo < right do
+            local mid = (lo + right) // 2
+            if boundGE(f, mid) then
+                right = mid
+            else
+                lo = mid + 1
+            end
+        end
+        return lo
     end
 
     local function less(x, y)
@@ -1039,24 +1746,27 @@ local function shortestExpression(A, N, fText)
         return x.k < y.k
     end
 
-    local function relax(v, ng, fromKey, symbol, opValue)
+    local function relax(v, ng, fromKey, symbol, cidx)
         if v == nil or ng >= bestCost then
-            return
-        end
-
-        local h = heuristic(v)
-        if ng + h >= bestCost then
             return
         end
 
         local k = fracKey(v)
         local old = best[k]
-        if old == nil or ng < old then
-            best[k] = ng
-            parent[k] = fromKey
-            parentOp[k] = { symbol = symbol, value = opValue }
-            heapPush(heap, { x = v, k = k, g = ng, f = ng + h }, less)
+        if old ~= nil and ng >= old then
+            return
         end
+        local h = heuristic(v)
+        if ng + h >= bestCost then
+            return
+        end
+        if old == nil then
+            stateCount = stateCount + 1
+        end
+        best[k] = ng
+        parent[k] = fromKey
+        parentOp[k] = { symbol = symbol, cidx = cidx }
+        heapPush(heap, { x = v, k = k, g = ng, f = ng + h }, less)
     end
 
     -- -----------------------------------------------------------------------
@@ -1065,7 +1775,7 @@ local function shortestExpression(A, N, fText)
 
     local function assemble()
         if meetValue ~= nil and meetG + distF[meetValue] == bestCost then
-            local fwd = forwardPathFromTable(distF, A, meetValue, cap)
+            local fwd = forwardPathFromTable(distF, forwardConsts, meetValue, cap)
             if fwd ~= nil and #fwd == distF[meetValue] then
                 local ops = {}
                 for i = 1, #fwd do
@@ -1102,17 +1812,35 @@ local function shortestExpression(A, N, fText)
         if ops == nil then
             return nil
         end
-        return makeExpression(ops)
+        return makeExpression(ops, tokens)
     end
 
     local clock0 = os.clock()
     local nextReport = 1.0
     local reportedCost = nil
-    local REPORT_INTERVAL = 10.0
+    local REPORT_BASE = 10.0
     local PHASE1_POPS = 300000
+
+    local function limbsDigits(l)
+        if #l == 0 then
+            return 1
+        end
+        return (#l - 1) * 7 + #tostring(l[#l])
+    end
+    local digitCount = math.max(limbsDigits(N.num), limbsDigits(N.den))
+    for i = 1, #A do
+        digitCount = math.max(digitCount, limbsDigits(A[i].num), limbsDigits(A[i].den))
+    end
 
     local function stamp()
         return string.format("%.1f", os.clock() - clock0)
+    end
+
+    local function adaptiveWait(saveTime)
+        local wDigits = REPORT_BASE * math.max(1, digitCount / 10)
+        local wStates = REPORT_BASE * math.max(1, math.floor(math.log(stateCount + 1, 10)))
+        local wSave = math.max(REPORT_BASE, saveTime * 10)
+        return math.max(wDigits, wStates, wSave)
     end
 
     -- 首次输出用标准三行格式, 之后每次带上时间戳与是否改进。
@@ -1123,6 +1851,8 @@ local function shortestExpression(A, N, fText)
                 io.write("Minimum operations: ", tostring(bestCost), "\n")
                 io.write("Expression: ", expr, "\n")
                 reportedCost = bestCost
+            elseif bestCost == math.huge then
+                io.write(string.format("[t=%ss] 搜索中...\n", stamp()))
             end
             if isFinal then
                 io.write(finalTag, tostring(bestCost), " 步\n")
@@ -1140,6 +1870,8 @@ local function shortestExpression(A, N, fText)
                 io.write("Expression: ", expr, "\n")
             end
             reportedCost = bestCost
+        elseif bestCost == math.huge then
+            io.write(string.format("[t=%ss] 搜索中...\n", stamp()))
         else
             io.write(string.format("[t=%ss] 仍未改进: %d 步\n", stamp(), bestCost))
         end
@@ -1172,8 +1904,14 @@ local function shortestExpression(A, N, fText)
             return nil
         end
 
-        if nextLine() ~= "v2" then
-            return fail("版本不是 v2")
+        local version = nextLine()
+        if version ~= "v2" and version ~= "v3" then
+            return fail("版本不是 v2/v3")
+        end
+        local isV3 = version == "v3"
+        local opLookup = {}
+        for i = 1, #A do
+            opLookup[A[i].text] = i
         end
         local headLine = nextLine()
         if headLine == nil then
@@ -1188,7 +1926,7 @@ local function shortestExpression(A, N, fText)
             return fail("常数个数不匹配")
         end
         for i = 1, m do
-            if tonumber(hf[2 + i]) ~= A[i] then
+            if hf[2 + i] ~= A[i].text then
                 return fail("常数内容不匹配")
             end
         end
@@ -1201,7 +1939,12 @@ local function shortestExpression(A, N, fText)
         if mf[1] ~= "meta" or #mf < 8 then
             return fail("meta 行格式错误")
         end
-        local savedCost = tonumber(mf[2])
+        local savedCost
+        if mf[2] == "inf" then
+            savedCost = math.huge
+        else
+            savedCost = tonumber(mf[2])
+        end
         local savedFrac = mf[3] == "1"
         local savedPops = tonumber(mf[4])
         local opsCount = tonumber(mf[5])
@@ -1224,11 +1967,19 @@ local function shortestExpression(A, N, fText)
                 if #of < 2 then
                     return fail("操作序列格式错误")
                 end
-                local v = tonumber(of[2])
-                if of[1] == "" or v == nil then
-                    return fail("操作数值无效")
+                if of[1] == "" then
+                    return fail("操作格式错误")
                 end
-                savedOps[i] = { symbol = of[1], value = v }
+                local cidx
+                if isV3 then
+                    cidx = tonumber(of[2])
+                else
+                    cidx = opLookup[of[2]]
+                end
+                if cidx == nil or cidx < 1 or cidx > #A or cidx % 1 ~= 0 then
+                    return fail("操作常数无效")
+                end
+                savedOps[i] = { symbol = of[1], cidx = cidx }
             end
         end
 
@@ -1267,11 +2018,16 @@ local function shortestExpression(A, N, fText)
                 rparent[k] = f[3]
             end
             if f[4] ~= "" and f[5] ~= "" then
-                local v = tonumber(f[5])
-                if v == nil then
-                    return fail("状态操作数值无效")
+                local cidx
+                if isV3 then
+                    cidx = tonumber(f[5])
+                else
+                    cidx = opLookup[f[5]]
                 end
-                rparentOp[k] = { symbol = f[4], value = v }
+                if cidx == nil or cidx < 1 or cidx > #A or cidx % 1 ~= 0 then
+                    return fail("状态操作常数无效")
+                end
+                rparentOp[k] = { symbol = f[4], cidx = cidx }
             end
             if os.clock() >= nextMsg then
                 io.stderr:write(string.format("  状态 %d / %d\n", i, bcount))
@@ -1327,6 +2083,7 @@ local function shortestExpression(A, N, fText)
         parent = rparent
         parentOp = rparentOp
         heap = rheap
+        stateCount = bcount
         allowFrac = savedFrac
         pops = savedPops
         meetKey = savedMeetKey
@@ -1356,10 +2113,10 @@ local function shortestExpression(A, N, fText)
             end
         end
 
-        w("v2\n")
+        w("v3\n")
         local head = { "A", tostring(#A) }
         for i = 1, #A do
-            head[#head + 1] = tostring(A[i])
+            head[#head + 1] = A[i].text
         end
         w(table.concat(head, "\t"), "\n")
 
@@ -1378,7 +2135,7 @@ local function shortestExpression(A, N, fText)
         if bestOps ~= nil then
             for i = 1, #bestOps do
                 local op = bestOps[i]
-                w(op.symbol, "\t", tostring(op.value), "\n")
+                w(op.symbol, "\t", tostring(op.cidx), "\n")
             end
         end
 
@@ -1394,7 +2151,7 @@ local function shortestExpression(A, N, fText)
             local op = parentOp[k]
             w(k, "\t", tostring(g), "\t", parent[k] or "", "\t",
                 op ~= nil and op.symbol or "", "\t",
-                op ~= nil and tostring(op.value) or "", "\n")
+                op ~= nil and tostring(op.cidx) or "", "\n")
         end
         w("heap\t", tostring(#heap), "\n")
         for i = 1, #heap do
@@ -1444,6 +2201,7 @@ local function shortestExpression(A, N, fText)
     local startH = heuristic(start)
     if not restored and nKey ~= nil and startH < bestCost then
         best[nKey] = 0
+        stateCount = stateCount + 1
         heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
     end
     writeAnswer(bestCost, render())
@@ -1469,6 +2227,7 @@ local function shortestExpression(A, N, fText)
                 parentOp = {}
                 heap = {}
                 best[nKey] = 0
+                stateCount = 1
                 heapPush(heap, { x = start, k = nKey, g = 0, f = startH }, less)
             end
         end
@@ -1479,10 +2238,7 @@ local function shortestExpression(A, N, fText)
                 local saveStart = os.clock()
                 saveCheckpoint()
                 local saveTime = os.clock() - saveStart
-                local wait = REPORT_INTERVAL
-                if saveTime * 10 > wait then
-                    wait = saveTime * 10
-                end
+                local wait = adaptiveWait(saveTime)
                 nextReport = (os.clock() - clock0) + wait
             end
         end
@@ -1498,17 +2254,15 @@ local function shortestExpression(A, N, fText)
             local ng = g + 1
             if ng < bestCost then
                 for i = 1, #A do
-                    local a = A[i]
-                    local aL = ALimbs[i]
-
-                    -- 逆向 u -> u-a: 撤销正向 +a
-                    relax(addConst(u, -1, a, aL), ng, uk, "+", a)
-                    -- 逆向 u -> u+a: 撤销正向 -a
-                    relax(addConst(u, 1, a, aL), ng, uk, "-", a)
-                    -- 逆向 u -> u/a: 撤销正向 *a
-                    relax(divConst(u, a, aL), ng, uk, "*", a)
-                    -- 逆向 u -> u*a: 撤销正向 /a
-                    relax(mulConst(u, a, aL), ng, uk, "/", a)
+                    local c = A[i]
+                    -- 逆向 u -> u-c: 撤销正向 +c
+                    relax(addConst(u, -1, c), ng, uk, "+", i)
+                    -- 逆向 u -> u+c: 撤销正向 -c
+                    relax(addConst(u, 1, c), ng, uk, "-", i)
+                    -- 逆向 u -> u/c: 撤销正向 *c
+                    relax(divConst(u, c), ng, uk, "*", i)
+                    -- 逆向 u -> u*c: 撤销正向 /c
+                    relax(mulConst(u, c), ng, uk, "/", i)
                 end
             end
         end
@@ -1521,12 +2275,16 @@ local function shortestExpression(A, N, fText)
         return
     end
 
-    if bestCost > 100000 then
-        error(string.format("表达式过长(至少 %d 步), 请检查常数与目标数", bestCost))
+    if ops == nil then
+        local fc, fops = fallbackOps(A, N, hasOne, oneIdx)
+        if fc ~= nil and fops ~= nil then
+            emit(fc, makeExpression(fops, tokens))
+            os.remove(CHECKPOINT_FILE)
+            return
+        end
+        error("无解: 搜索空间已耗尽")
     end
-
-    local c, e = fallbackExpression(A, N, hasOne)
-    emit(c, e)
+    report(true, string.format("[t=%ss] 已证明最优: ", stamp()))
     os.remove(CHECKPOINT_FILE)
 end
 
@@ -1534,83 +2292,91 @@ end
 -- 输入输出
 -- ---------------------------------------------------------------------------
 
-local function parseNumberLine(line)
-    local values = {}
-    for token in line:gmatch("%S+") do
-        local value = tonumber(token)
-        if value == nil or math.type(value) ~= "integer" then
-            error("输入必须全部是 Lua 5.3+ 可精确表示的整数：" .. token)
-        end
-        values[#values + 1] = value
-    end
-    return values
-end
-
-local function readNumberLine()
-    while true do
-        local line = io.read("*l")
-        if line == nil then
-            return nil
-        end
-        if line:match("%S") then
-            return parseNumberLine(line)
-        end
-    end
-end
-
 local function parseInput()
-    local values = {}
+    local tokensIn = {}
     local function ensure(count, message)
-        while #values < count do
-            local more = readNumberLine()
-            if more == nil then
+        while #tokensIn < count do
+            local line = io.read("*l")
+            if line == nil then
                 error(message)
             end
-            for _, value in ipairs(more) do
-                values[#values + 1] = value
+            for tok in line:gmatch("%S+") do
+                tokensIn[#tokensIn + 1] = tok
             end
         end
     end
 
     ensure(1, "输入不能为空：请依次输入 m、m 个常数和目标数 N")
-    local m = values[1]
-    if m <= 0 then
+    local mTok = tokensIn[1]
+    if not mTok:match("^%d+$") then
+        error("常数个数 m 必须是正整数: " .. mTok)
+    end
+    local m = tonumber(mTok)
+    if m == nil or m <= 0 then
         error("常数个数 m 必须大于 0")
     end
 
     ensure(m + 2, string.format("输入不足：声明 m=%d，需要 m 个常数和目标数 N", m))
-    if #values ~= m + 2 then
-        error(string.format("输入个数不匹配：声明 m=%d，应输入 %d 个整数，实际输入 %d 个", m, m + 2, #values))
+    if #tokensIn ~= m + 2 then
+        error(string.format("输入个数不匹配：声明 m=%d，应输入 %d 项，实际输入 %d 项",
+            m, m + 2, #tokensIn))
     end
 
-    local rawA = {}
-    for i = 2, m + 1 do
-        rawA[#rawA + 1] = values[i]
-    end
-    local N = values[m + 2]
-
-    if N < 0 then
-        error("N 必须是非负整数")
-    end
-    if N > MAXINT - 1 then
-        error("为保证 N+1 的可行上界可精确表示，要求 N <= math.maxinteger-1")
-    end
-
-    for i = 1, #rawA do
-        if rawA[i] <= 0 then
-            error("所有可用常数必须是正整数")
+    local raw = {}
+    for i = 1, m do
+        local tok = tokensIn[1 + i]
+        local isExpr = not tok:match("^%d+$")
+        local okEval, val = pcall(evalExpression, tok)
+        if not okEval then
+            error("常数 '" .. tok .. "' 求值失败: " .. tostring(val))
         end
+        if ratIsZero(val) or val.neg then
+            error("常数 '" .. tok .. "' 必须是正有理数")
+        end
+        local text
+        if isExpr then
+            text = tok
+        else
+            text = limbsToDecimal(val.num)
+        end
+        raw[#raw + 1] = { rat = val, text = text, isExpr = isExpr, order = #raw + 1 }
     end
 
-    table.sort(rawA)
+    local nTok = tokensIn[m + 2]
+    local okN, Nval = pcall(evalExpression, nTok)
+    if not okN then
+        error("目标 N '" .. nTok .. "' 求值失败: " .. tostring(Nval))
+    end
+
+    table.sort(raw, function(x, y)
+        local c = ratCmp(x.rat, y.rat)
+        if c ~= 0 then
+            return c < 0
+        end
+        return x.order < y.order
+    end)
+
     local A = {}
-    for _, a in ipairs(rawA) do
-        if A[#A] ~= a then
-            A[#A + 1] = a
+    for _, item in ipairs(raw) do
+        local v = item.rat
+        if #A == 0 or not ratEquals(A[#A], v) then
+            local e = {
+                neg = false,
+                num = v.num,
+                den = v.den,
+                text = item.text,
+                isExpr = item.isExpr,
+            }
+            e.isInteger = (#e.den == 1 and e.den[1] == 1)
+            if e.isInteger then
+                e.smallInt = trySmall(e.num)
+            end
+            e.isOne = (#e.num == 1 and e.num[1] == 1 and #e.den == 1 and e.den[1] == 1)
+            A[#A + 1] = e
         end
     end
 
-    return A, N
+    return A, Nval
 end
 
 local function main()
@@ -1621,7 +2387,7 @@ local function main()
     io.write("Frobenius: ", fText, "\n")
     io.flush()
 
-    -- 搜索过程自己负责输出: 首个结果立即打印, 之后每 10 秒打印最新结果。
+    -- 搜索过程自己负责输出: 首个结果立即打印, 之后按数量级自适应间隔打印最新结果。
     shortestExpression(A, N, fText)
 end
 
